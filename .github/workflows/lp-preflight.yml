@@ -1,0 +1,65 @@
+name: LP sandbox preflight
+on:
+  push:
+    paths: [.github/workflows/lp-preflight.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  isolation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check strict isolation with harmless local fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          df -h /tmp
+          free -h
+          probe=$(mktemp -d /tmp/lp-preflight.XXXXXX)
+          chmod 755 "$probe"
+          mkdir "$probe/inside" "$probe/outside"
+          sudo chown nobody:nogroup "$probe/inside" "$probe/outside"
+          curl --fail --silent --show-error --location --retry 2 https://api.github.com/repos/Zouuup/landrun/releases/tags/v0.2.0 -o "$probe/release.json"
+          url=$(/usr/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); a=[x["browser_download_url"] for x in d["assets"] if x.get("digest")=="sha256:2738aa171a83246d98a24ef8afa756512b1f013b6ca7dcc95313276f8d41a8d6"]; assert len(a)==1 and a[0].startswith("https://github.com/Zouuup/landrun/releases/download/v0.2.0/"); print(a[0])' "$probe/release.json")
+          curl --fail --silent --show-error --location --retry 2 "$url" -o "$probe/landrun"
+          echo "2738aa171a83246d98a24ef8afa756512b1f013b6ca7dcc95313276f8d41a8d6  $probe/landrun" | sha256sum --check
+          chmod 755 "$probe/landrun"
+          cat > "$probe/check.py" <<'PY'
+          import ctypes, errno, pathlib, socket, sys
+          root = pathlib.Path(sys.argv[1]); mode = sys.argv[2]
+          allowed = root / 'inside' / mode
+          outside = root / 'outside' / mode
+          families = (socket.AF_UNIX, socket.AF_INET, socket.AF_INET6)
+          def open_socket(family):
+              with socket.socket(family, socket.SOCK_STREAM):
+                  pass
+          def reject(fn, name, expected):
+              try:
+                  fn()
+              except OSError as e:
+                  if e.errno not in expected:
+                      raise
+                  print(name, 'denied:', e.errno)
+              else:
+                  raise RuntimeError(name + ' unexpectedly succeeded')
+          allowed.write_text('fixture')
+          if mode == 'control':
+              libc = ctypes.CDLL(None, use_errno=True)
+              abi = libc.syscall(444, 0, 0, 1)
+              print('Landlock ABI:', abi, 'errno:', ctypes.get_errno())
+              assert abi >= 4
+              outside.write_text('fixture')
+              for family in families:
+                  open_socket(family)
+          else:
+              reject(lambda: outside.write_text('fixture'), 'outside write', {errno.EACCES, errno.EPERM})
+              for family in families:
+                  reject(lambda: open_socket(family), family.name, {errno.EPERM, errno.EACCES, errno.EAFNOSUPPORT})
+          print(mode, 'PASS')
+          PY
+          sudo -u nobody /usr/bin/python3 -B "$probe/check.py" "$probe" control
+          sudo systemd-run --wait --pipe --collect -p User=nobody -p NoNewPrivileges=yes -p PrivateNetwork=yes -p 'RestrictAddressFamilies=~AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK AF_VSOCK' -- "$probe/landrun" --rox /usr --ro "$probe/check.py" --rw "$probe/inside" -- /usr/bin/python3 -B "$probe/check.py" "$probe" restricted
+          test -f "$probe/inside/restricted"
+          test ! -e "$probe/outside/restricted"
+          echo 'Isolation preflight passed. No Lean proof was run in this workflow.'
