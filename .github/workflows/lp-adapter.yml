@@ -136,7 +136,7 @@ jobs:
           FILE="$BASE/LP01_AdapterFixtures.lean"
           sudo tee "$FILE" >/dev/null <<'LEAN_FIXTURE'
           import OAI.Optimization.LinearProgramming.PrimalDual.Finite
-          import Mathlib.Data.Matrix.Notation
+          import Mathlib.LinearAlgebra.Matrix.Notation
           
           namespace LP01.PublicFixture
           open Matrix
@@ -237,7 +237,7 @@ jobs:
           isolated() {
             sudo systemd-run --wait --pipe --collect -p User=lpreplay -p NoNewPrivileges=yes -p PrivateNetwork=yes -p PrivateTmp=yes -p ProtectHome=yes -p ProtectProc=invisible -p ProtectSystem=strict -p "ReadWritePaths=$PROJECT/.lake" -p 'RestrictAddressFamilies=~AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK AF_VSOCK' --working-directory="$PROJECT" -- /usr/bin/env -i HOME="$BASE/home" PATH="$BASE/toolchain/bin:/usr/bin:/bin" "$BASE/toolchain/bin/lake" "$@"
           }
-          isolated build +OAI.Optimization.LinearProgramming.PrimalDual.Finite
+          isolated build +OAI.Optimization.LinearProgramming.PrimalDual.Finite +Mathlib.LinearAlgebra.Matrix.Notation
           isolated env lean "$FILE" 2>&1 | tee "$RUNNER_TEMP/lp01-adapter.log"
           for name in optReply runReply infReply; do
             grep -F "LP01.PublicFixture.$name" "$RUNNER_TEMP/lp01-adapter.log"
