@@ -108,7 +108,25 @@ jobs:
           test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = d13f23b723b8a846827a245b89c10fc7d3f11612
           git -C .lake/packages/HexBareiss apply --reverse --check "$PWD/patches/HexBareiss-lean4341.patch"
           (cd .lake/packages/mathlib; lake exe cache get)
-          ! find .lake/build -name Optimization.olean -print 2>/dev/null | grep -q .
+          # Only pinned public native dependencies are compiled before isolation.
+          test "$(git -C .lake/packages/HexArith rev-parse HEAD)" = 28ee623fae982665bc46301eaa50057c1ead224a
+          test "$(git -C .lake/packages/HexLLL rev-parse HEAD)" = 5676b60afa8401aea99c77091e94152d07e9c222
+          cc --version
+          lake build @HexArith/hexarithffi @HexLLL/hexlllffi
+          arith=.lake/packages/HexArith/.lake/build/lib/libhexarithffi.a
+          lll=.lake/packages/HexLLL/.lake/build/lib/libhexlllffi.a
+          test -s "$arith"
+          test -s "$lll"
+          test "$(ar t "$arith" | LC_ALL=C sort)" = "$(printf '%s\n' mpz_gcdext.o wide_arith.o)"
+          test "$(ar t "$lll")" = lean_hexlll_provider.o
+          sha256sum "$arith" "$lll"
+          if [[ -d .lake/build ]]; then
+            proof_artifacts=$(find .lake/build -type f \( -name '*.olean' -o -name '*.ilean' \) -print)
+            if [[ -n "$proof_artifacts" ]]; then
+              printf 'Unexpected root project proof artifacts before replay:\n%s\n' "$proof_artifacts" >&2
+              exit 1
+            fi
+          fi
           df -h "$BASE"
           STAGE
       - name: Run stock Comparator offline with strict Landrun
