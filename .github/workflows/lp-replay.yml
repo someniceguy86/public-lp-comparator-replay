@@ -20,9 +20,7 @@ jobs:
           chmod 755 "$probe"
           mkdir "$probe/inside" "$probe/outside"
           sudo chown nobody:nogroup "$probe/inside" "$probe/outside"
-          curl --fail --silent --show-error --location --retry 2 https://api.github.com/repos/Zouuup/landrun/releases/tags/v0.2.0 -o "$probe/release.json"
-          url=$(/usr/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); a=[x["browser_download_url"] for x in d["assets"] if x.get("digest")=="sha256:2738aa171a83246d98a24ef8afa756512b1f013b6ca7dcc95313276f8d41a8d6"]; assert len(a)==1 and a[0].startswith("https://github.com/Zouuup/landrun/releases/download/v0.2.0/"); print(a[0])' "$probe/release.json")
-          curl --fail --silent --show-error --location --retry 2 "$url" -o "$probe/landrun"
+          curl --fail --silent --show-error --location --retry 3 https://github.com/Zouuup/landrun/releases/download/v0.2.0/landrun-linux-amd64 -o "$probe/landrun"
           echo "2738aa171a83246d98a24ef8afa756512b1f013b6ca7dcc95313276f8d41a8d6  $probe/landrun" | sha256sum --check
           chmod 755 "$probe/landrun"
           cat > "$probe/check.py" <<'PY'
