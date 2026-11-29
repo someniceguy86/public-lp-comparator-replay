@@ -1,0 +1,246 @@
+name: Pinned LP adapter fixtures
+on:
+  push:
+    paths: [.github/workflows/lp-adapter.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Prove isolation on this VM before staging input
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          df -h /tmp
+          free -h
+          probe=$(mktemp -d /tmp/lp-preflight.XXXXXX)
+          chmod 755 "$probe"
+          mkdir "$probe/inside" "$probe/outside"
+          sudo chown nobody:nogroup "$probe/inside" "$probe/outside"
+          curl --fail --silent --show-error --location --retry 3 https://github.com/Zouuup/landrun/releases/download/v0.2.0/landrun-linux-amd64 -o "$probe/landrun"
+          echo "2738aa171a83246d98a24ef8afa756512b1f013b6ca7dcc95313276f8d41a8d6  $probe/landrun" | sha256sum --check
+          chmod 755 "$probe/landrun"
+          cat > "$probe/check.py" <<'PY'
+          import ctypes, errno, pathlib, socket, sys
+          root = pathlib.Path(sys.argv[1]); mode = sys.argv[2]
+          allowed = root / 'inside' / mode
+          outside = root / 'outside' / mode
+          families = (socket.AF_UNIX, socket.AF_INET, socket.AF_INET6)
+          def open_socket(family):
+              with socket.socket(family, socket.SOCK_STREAM):
+                  pass
+          def reject(fn, name, expected):
+              try:
+                  fn()
+              except OSError as e:
+                  if e.errno not in expected:
+                      raise
+                  print(name, 'denied:', e.errno)
+              else:
+                  raise RuntimeError(name + ' unexpectedly succeeded')
+          allowed.write_text('fixture')
+          if mode == 'control':
+              libc = ctypes.CDLL(None, use_errno=True)
+              abi = libc.syscall(444, 0, 0, 1)
+              print('Landlock ABI:', abi, 'errno:', ctypes.get_errno())
+              assert abi >= 4
+              outside.write_text('fixture')
+              for family in families:
+                  open_socket(family)
+          else:
+              reject(lambda: outside.write_text('fixture'), 'outside write', {errno.EACCES, errno.EPERM})
+              for family in families:
+                  reject(lambda: open_socket(family), family.name, {errno.EPERM, errno.EACCES, errno.EAFNOSUPPORT})
+          print(mode, 'PASS')
+          PY
+          sudo -u nobody /usr/bin/python3 -B "$probe/check.py" "$probe" control
+          sudo systemd-run --wait --pipe --collect -p User=nobody -p NoNewPrivileges=yes -p PrivateNetwork=yes -p 'RestrictAddressFamilies=~AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK AF_VSOCK' -- "$probe/landrun" --rox /usr --ro "$probe/check.py" --rw "$probe/inside" -- /usr/bin/python3 -B "$probe/check.py" "$probe" restricted
+          test -f "$probe/inside/restricted"
+          test ! -e "$probe/outside/restricted"
+          echo 'This VM passed strict isolation controls.'
+          sudo install -m 0755 "$probe/landrun" /usr/local/bin/lp-pinned-landrun
+      - name: Stage exact public source and trusted dependency cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=/opt/lp01-replay
+          sudo useradd --no-create-home --home-dir "$BASE/home" --shell /bin/bash lpreplay
+          sudo install -d -o lpreplay -g lpreplay -m 0755 "$BASE" "$BASE/home"
+          sudo -u lpreplay env -i HOME="$BASE/home" PATH=/usr/bin:/bin BASE="$BASE" GIT_TERMINAL_PROMPT=0 bash --noprofile --norc <<'STAGE'
+          set -euo pipefail
+          p=3344da59991ed94f9ba711217b29c1d760badfa6
+          cmp=d03acab154d269c06e60e4de7e4cc85deebff94b
+          exp=076e8e57707e813375e8f9da8bf989799ace9680
+          cd "$BASE"
+          curl -fLsS --retry 2 https://github.com/leanprover/lean4/releases/download/v4.34.1/lean-4.34.1-linux.tar.zst -o lean.tar.zst
+          echo '47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4  lean.tar.zst' | sha256sum -c -
+          mkdir toolchain
+          tar --zstd --strip-components=1 -xf lean.tar.zst -C toolchain
+          rm lean.tar.zst
+          export PATH="$BASE/toolchain/bin:$PATH"
+          lean --version
+          git init -q checker
+          git -C checker fetch --depth=1 https://github.com/leanprover/comparator.git "$cmp"
+          git -C checker checkout -q --detach FETCH_HEAD
+          test "$(git -C checker rev-parse HEAD)" = "$cmp"
+          (cd checker; lake build lean4export comparator)
+          test "$(git -C checker/.lake/packages/lean4export rev-parse HEAD)" = "$exp"
+          git init -q publisher
+          git -C publisher remote add origin https://github.com/openai/math.git
+          git -C publisher sparse-checkout set lean
+          git -C publisher fetch --depth=1 origin "$p"
+          git -C publisher checkout -q --detach FETCH_HEAD
+          test "$(git -C publisher rev-parse HEAD)" = "$p"
+          cd publisher/lean
+          for pair in '6125edfbe0b9434f4601ea04ae702ed1b3d3178f ComparatorChallenges/LinearProgramming.lean' '83c189fa30a5b8dfd3159a49caee3aee6cc8fc3f ComparatorChallenges/LinearProgramming.json' '88b4d7d15964f05fcdb2e3b11545e1bc6fe213cf OAI/Optimization/LinearProgramming/Optimization.lean' '4674ac890745ccb884dc1c42933a4521c16e749c OAI/Optimization/LinearProgramming/Feasibility.lean'; do
+            read -r blob file <<< "$pair"
+            test "$(git hash-object "$file")" = "$blob"
+            printf '%s %s\n' "$blob" "$file"
+          done
+          cat ComparatorChallenges/LinearProgramming.json
+          lake update
+          git diff --exit-code -- lakefile.lean lake-manifest.json lean-toolchain ComparatorChallenges/LinearProgramming.lean ComparatorChallenges/LinearProgramming.json
+          test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = d13f23b723b8a846827a245b89c10fc7d3f11612
+          git -C .lake/packages/HexBareiss apply --reverse --check "$PWD/patches/HexBareiss-lean4341.patch"
+          (cd .lake/packages/mathlib; lake exe cache get)
+          # Only pinned public native dependencies are compiled before isolation.
+          test "$(git -C .lake/packages/HexArith rev-parse HEAD)" = 28ee623fae982665bc46301eaa50057c1ead224a
+          test "$(git -C .lake/packages/HexLLL rev-parse HEAD)" = 5676b60afa8401aea99c77091e94152d07e9c222
+          cc --version
+          lake build @HexArith/hexarithffi @HexLLL/hexlllffi
+          arith=.lake/packages/HexArith/.lake/build/lib/libhexarithffi.a
+          lll=.lake/packages/HexLLL/.lake/build/lib/libhexlllffi.a
+          test -s "$arith"
+          test -s "$lll"
+          test "$(ar t "$arith" | LC_ALL=C sort)" = "$(printf '%s\n' mpz_gcdext.o wide_arith.o)"
+          test "$(ar t "$lll")" = lean_hexlll_provider.o
+          sha256sum "$arith" "$lll"
+          if [[ -d .lake/build ]]; then
+            proof_artifacts=$(find .lake/build -type f \( -name '*.olean' -o -name '*.ilean' \) -print)
+            if [[ -n "$proof_artifacts" ]]; then
+              printf 'Unexpected root project proof artifacts before replay:\n%s\n' "$proof_artifacts" >&2
+              exit 1
+            fi
+          fi
+          df -h "$BASE"
+          STAGE
+      - name: Check typed adapter fixtures offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=/opt/lp01-replay
+          PROJECT="$BASE/publisher/lean"
+          FILE="$BASE/LP01_AdapterFixtures.lean"
+          sudo tee "$FILE" >/dev/null <<'LEAN_FIXTURE'
+          import OAI.Optimization.LinearProgramming.PrimalDual.Finite
+          import Mathlib.Data.Matrix.Notation
+          
+          namespace LP01.PublicFixture
+          open Matrix
+          open OAI.Optimization.LinearProgramming.PrimalDual
+          
+          set_option autoImplicit false
+          set_option maxRecDepth 4096
+          set_option maxHeartbeats 4000000
+          
+          def Aopt : Matrix (Fin 2) (Fin 1) ℚ := !![2; -1]
+          def bopt : Fin 2 → ℚ := ![3, 0]
+          def copt : Fin 1 → ℚ := ![1]
+          def zopt : Fin 3 → ℚ := ![(3 : ℚ)/2, (1 : ℚ)/2, 0]
+          
+          theorem optBase : Aopt *ᵥ (![0] : Fin 1 → ℚ) ≤ bopt := by
+            change ∀ i, (Aopt *ᵥ (![0] : Fin 1 → ℚ)) i ≤ bopt i
+            decide
+          
+          theorem optJoint : finJointMatrix Aopt bopt copt *ᵥ zopt ≤ finJointRhs bopt copt := by
+            change ∀ i, (finJointMatrix Aopt bopt copt *ᵥ zopt) i ≤ finJointRhs bopt copt i
+            decide
+          
+          noncomputable def optReply : OptimizationReply Aopt bopt copt :=
+            finishFinite Aopt bopt copt ![0] optBase (.feasible zopt optJoint)
+          
+          theorem optValue : copt ⬝ᵥ (![3/2] : Fin 1 → ℚ) = (3 : ℚ)/2 := by decide
+          
+          theorem rejectWrongOpt :
+              ¬ ∀ i, (finJointMatrix Aopt bopt copt *ᵥ (![3/2, 0, 1/2] : Fin 3 → ℚ)) i ≤ finJointRhs bopt copt i := by
+            decide
+          
+          def Arun : Matrix (Fin 1) (Fin 1) ℚ := !![-2]
+          def brun : Fin 1 → ℚ := ![0]
+          def crun : Fin 1 → ℚ := ![3]
+          def Mrun : Matrix (Fin 5) (Fin 2) ℚ := finJointMatrix Arun brun crun
+          def hrun : Fin 5 → ℚ := finJointRhs brun crun
+          def srun : Fin 5 → ℚ := ![0, 2, 0, 1, 0]
+          
+          theorem runBase : Arun *ᵥ (![0] : Fin 1 → ℚ) ≤ brun := by
+            change ∀ i, (Arun *ᵥ (![0] : Fin 1 → ℚ)) i ≤ brun i
+            decide
+          
+          theorem one_le_rank_of_corner {m n : ℕ} (A : Matrix (Fin m) (Fin n) ℚ)
+              (i : Fin m) (j : Fin n) (h : A i j ≠ 0) : 1 ≤ A.rank := by
+            let ri : Fin 1 → Fin m := fun _ => i
+            let cj : Fin 1 → Fin n := fun _ => j
+            have hd : (A.submatrix ri cj).det ≠ 0 := by
+              rw [Matrix.det_fin_one]
+              exact h
+            have hl := Matrix.rank_submatrix_le A ri cj
+            rw [Matrix.rank_of_det_ne_zero hd, Fintype.card_fin] at hl
+            exact hl
+          
+          theorem runCert : SparseCertificate Mrun hrun srun := by
+            refine ⟨?_, ?_, ?_, ?_⟩
+            · change ∀ i, (0 : ℚ) ≤ srun i
+              decide
+            · funext j
+              rw [Pi.zero_apply]
+              have h : ∀ j, (Mrunᵀ *ᵥ srun) j = 0 := by decide
+              exact h j
+            · decide
+            · have hc : (Finset.univ.filter fun i => srun i ≠ 0).card = 2 := by decide
+              have hr := one_le_rank_of_corner Mrun 0 0 (by decide)
+              omega
+          
+          noncomputable def runReply : OptimizationReply Arun brun crun :=
+            finishFinite Arun brun crun ![0] runBase (.infeasible srun runCert)
+          
+          theorem runRay : (∀ i, (Arun *ᵥ (![1/3] : Fin 1 → ℚ)) i ≤ 0) ∧
+              crun ⬝ᵥ (![1/3] : Fin 1 → ℚ) = 1 := by decide
+          
+          def Ainf : Matrix (Fin 2) (Fin 1) ℚ := !![1; -1]
+          def binf : Fin 2 → ℚ := ![0, -1]
+          def yinf : Fin 2 → ℚ := ![1, 1]
+          
+          theorem infCert : SparseCertificate Ainf binf yinf := by
+            refine ⟨?_, ?_, ?_, ?_⟩
+            · change ∀ i, (0 : ℚ) ≤ yinf i
+              decide
+            · funext j
+              have h : ∀ j, (Ainfᵀ *ᵥ yinf) j = 0 := by decide
+              exact h j
+            · decide
+            · have hc : (Finset.univ.filter fun i => yinf i ≠ 0).card = 2 := by decide
+              have hr := one_le_rank_of_corner Ainf 0 0 (by decide)
+              omega
+          
+          def infReply : FeasibilityReply Ainf binf := .infeasible yinf infCert
+          
+          #print axioms optReply
+          #print axioms runReply
+          #print axioms infReply
+          end LP01.PublicFixture
+          LEAN_FIXTURE
+          sudo chmod 0644 "$FILE"
+          sha256sum "$FILE"
+          isolated() {
+            sudo systemd-run --wait --pipe --collect -p User=lpreplay -p NoNewPrivileges=yes -p PrivateNetwork=yes -p PrivateTmp=yes -p ProtectHome=yes -p ProtectProc=invisible -p ProtectSystem=strict -p "ReadWritePaths=$PROJECT/.lake" -p 'RestrictAddressFamilies=~AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK AF_VSOCK' --working-directory="$PROJECT" -- /usr/bin/env -i HOME="$BASE/home" PATH="$BASE/toolchain/bin:/usr/bin:/bin" "$BASE/toolchain/bin/lake" "$@"
+          }
+          isolated build +OAI.Optimization.LinearProgramming.PrimalDual.Finite
+          isolated env lean "$FILE" 2>&1 | tee "$RUNNER_TEMP/lp01-adapter.log"
+          for name in optReply runReply infReply; do
+            grep -F "LP01.PublicFixture.$name" "$RUNNER_TEMP/lp01-adapter.log"
+          done
+          if grep -E 'sorryAx|Lean\.ofReduceBool' "$RUNNER_TEMP/lp01-adapter.log"; then exit 1; fi
+          echo 'Exact typed optimum, ray, and first-reply fixtures passed.'
