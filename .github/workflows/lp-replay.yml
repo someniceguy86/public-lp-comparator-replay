@@ -1,0 +1,142 @@
+name: Pinned LP Comparator
+on:
+  push:
+    paths: [.github/workflows/lp-replay.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  comparator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - name: Prove isolation on this VM before staging input
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          df -h /tmp
+          free -h
+          probe=$(mktemp -d /tmp/lp-preflight.XXXXXX)
+          chmod 755 "$probe"
+          mkdir "$probe/inside" "$probe/outside"
+          sudo chown nobody:nogroup "$probe/inside" "$probe/outside"
+          curl --fail --silent --show-error --location --retry 2 https://api.github.com/repos/Zouuup/landrun/releases/tags/v0.2.0 -o "$probe/release.json"
+          url=$(/usr/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); a=[x["browser_download_url"] for x in d["assets"] if x.get("digest")=="sha256:2738aa171a83246d98a24ef8afa756512b1f013b6ca7dcc95313276f8d41a8d6"]; assert len(a)==1 and a[0].startswith("https://github.com/Zouuup/landrun/releases/download/v0.2.0/"); print(a[0])' "$probe/release.json")
+          curl --fail --silent --show-error --location --retry 2 "$url" -o "$probe/landrun"
+          echo "2738aa171a83246d98a24ef8afa756512b1f013b6ca7dcc95313276f8d41a8d6  $probe/landrun" | sha256sum --check
+          chmod 755 "$probe/landrun"
+          cat > "$probe/check.py" <<'PY'
+          import ctypes, errno, pathlib, socket, sys
+          root = pathlib.Path(sys.argv[1]); mode = sys.argv[2]
+          allowed = root / 'inside' / mode
+          outside = root / 'outside' / mode
+          families = (socket.AF_UNIX, socket.AF_INET, socket.AF_INET6)
+          def open_socket(family):
+              with socket.socket(family, socket.SOCK_STREAM):
+                  pass
+          def reject(fn, name, expected):
+              try:
+                  fn()
+              except OSError as e:
+                  if e.errno not in expected:
+                      raise
+                  print(name, 'denied:', e.errno)
+              else:
+                  raise RuntimeError(name + ' unexpectedly succeeded')
+          allowed.write_text('fixture')
+          if mode == 'control':
+              libc = ctypes.CDLL(None, use_errno=True)
+              abi = libc.syscall(444, 0, 0, 1)
+              print('Landlock ABI:', abi, 'errno:', ctypes.get_errno())
+              assert abi >= 4
+              outside.write_text('fixture')
+              for family in families:
+                  open_socket(family)
+          else:
+              reject(lambda: outside.write_text('fixture'), 'outside write', {errno.EACCES, errno.EPERM})
+              for family in families:
+                  reject(lambda: open_socket(family), family.name, {errno.EPERM, errno.EACCES, errno.EAFNOSUPPORT})
+          print(mode, 'PASS')
+          PY
+          sudo -u nobody /usr/bin/python3 -B "$probe/check.py" "$probe" control
+          sudo systemd-run --wait --pipe --collect -p User=nobody -p NoNewPrivileges=yes -p PrivateNetwork=yes -p 'RestrictAddressFamilies=~AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK AF_VSOCK' -- "$probe/landrun" --rox /usr --ro "$probe/check.py" --rw "$probe/inside" -- /usr/bin/python3 -B "$probe/check.py" "$probe" restricted
+          test -f "$probe/inside/restricted"
+          test ! -e "$probe/outside/restricted"
+          echo 'This VM passed strict isolation controls.'
+          sudo install -m 0755 "$probe/landrun" /usr/local/bin/lp-pinned-landrun
+      - name: Stage exact public source and trusted dependency cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=/opt/lp01-replay
+          sudo useradd --no-create-home --home-dir "$BASE/home" --shell /bin/bash lpreplay
+          sudo install -d -o lpreplay -g lpreplay -m 0755 "$BASE" "$BASE/home"
+          sudo -u lpreplay env -i HOME="$BASE/home" PATH=/usr/bin:/bin BASE="$BASE" GIT_TERMINAL_PROMPT=0 bash --noprofile --norc <<'STAGE'
+          set -euo pipefail
+          p=3344da59991ed94f9ba711217b29c1d760badfa6
+          cmp=d03acab154d269c06e60e4de7e4cc85deebff94b
+          exp=076e8e57707e813375e8f9da8bf989799ace9680
+          cd "$BASE"
+          curl -fLsS --retry 2 https://github.com/leanprover/lean4/releases/download/v4.34.1/lean-4.34.1-linux.tar.zst -o lean.tar.zst
+          echo '47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4  lean.tar.zst' | sha256sum -c -
+          mkdir toolchain
+          tar --zstd --strip-components=1 -xf lean.tar.zst -C toolchain
+          rm lean.tar.zst
+          export PATH="$BASE/toolchain/bin:$PATH"
+          lean --version
+          git init -q checker
+          git -C checker fetch --depth=1 https://github.com/leanprover/comparator.git "$cmp"
+          git -C checker checkout -q --detach FETCH_HEAD
+          test "$(git -C checker rev-parse HEAD)" = "$cmp"
+          (cd checker; lake build lean4export comparator)
+          test "$(git -C checker/.lake/packages/lean4export rev-parse HEAD)" = "$exp"
+          git init -q publisher
+          git -C publisher remote add origin https://github.com/openai/math.git
+          git -C publisher sparse-checkout set lean
+          git -C publisher fetch --depth=1 origin "$p"
+          git -C publisher checkout -q --detach FETCH_HEAD
+          test "$(git -C publisher rev-parse HEAD)" = "$p"
+          cd publisher/lean
+          for pair in '6125edfbe0b9434f4601ea04ae702ed1b3d3178f ComparatorChallenges/LinearProgramming.lean' '83c189fa30a5b8dfd3159a49caee3aee6cc8fc3f ComparatorChallenges/LinearProgramming.json' '88b4d7d15964f05fcdb2e3b11545e1bc6fe213cf OAI/Optimization/LinearProgramming/Optimization.lean' '4674ac890745ccb884dc1c42933a4521c16e749c OAI/Optimization/LinearProgramming/Feasibility.lean'; do
+            read -r blob file <<< "$pair"
+            test "$(git hash-object "$file")" = "$blob"
+            printf '%s %s\n' "$blob" "$file"
+          done
+          cat ComparatorChallenges/LinearProgramming.json
+          lake update
+          git diff --exit-code -- lakefile.lean lake-manifest.json lean-toolchain ComparatorChallenges/LinearProgramming.lean ComparatorChallenges/LinearProgramming.json
+          test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = d13f23b723b8a846827a245b89c10fc7d3f11612
+          git -C .lake/packages/HexBareiss apply --reverse --check "$PWD/patches/HexBareiss-lean4341.patch"
+          (cd .lake/packages/mathlib; lake exe cache get)
+          ! find .lake/build -name Optimization.olean -print 2>/dev/null | grep -q .
+          df -h "$BASE"
+          STAGE
+      - name: Run stock Comparator offline with strict Landrun
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=/opt/lp01-replay
+          CHECKER="$BASE/checker/.lake/build/bin/comparator"
+          EXPORTER="$BASE/checker/.lake/packages/lean4export/.lake/build/bin/lean4export"
+          PROJECT="$BASE/publisher/lean"
+          sudo install -d -m 0755 "$BASE/launch"
+          sudo tee "$BASE/launch/strict-landrun" >/dev/null <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          args=(); count=0; inside=0
+          for arg; do
+            if ((inside == 0)) && [[ "$arg" == --best-effort ]]; then
+              count=$((count+1)); continue
+            fi
+            if [[ "$arg" == -- ]]; then inside=1; fi
+            args+=("$arg")
+          done
+          [[ "$count" == 1 && "$inside" == 1 ]]
+          echo '2738aa171a83246d98a24ef8afa756512b1f013b6ca7dcc95313276f8d41a8d6  /usr/local/bin/lp-pinned-landrun' | sha256sum --check >&2
+          exec /usr/local/bin/lp-pinned-landrun "${args[@]}"
+          SH
+          sudo chmod 0755 "$BASE/launch/strict-landrun"
+          test -x "$CHECKER" && test -x "$EXPORTER"
+          sha256sum "$CHECKER" "$EXPORTER" "$BASE/launch/strict-landrun"
+          sudo systemd-run --wait --pipe --collect -p User=lpreplay -p NoNewPrivileges=yes -p PrivateNetwork=yes -p PrivateTmp=yes -p ProtectHome=yes -p ProtectProc=invisible -p ProtectSystem=strict -p "ReadWritePaths=$PROJECT/.lake" -p 'RestrictAddressFamilies=~AF_UNIX AF_INET AF_INET6 AF_PACKET AF_NETLINK AF_VSOCK' --working-directory="$PROJECT" -- /usr/bin/env -i HOME="$BASE/home" PATH="$BASE/toolchain/bin:/usr/bin:/bin" COMPARATOR_LANDRUN="$BASE/launch/strict-landrun" COMPARATOR_LEAN4EXPORT="$EXPORTER" "$BASE/toolchain/bin/lake" env "$CHECKER" ComparatorChallenges/LinearProgramming.json
+          echo 'Pinned LP Comparator exited successfully; inspect the theorem and kernel verdict above.'
