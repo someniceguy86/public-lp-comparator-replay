@@ -153,20 +153,20 @@ jobs:
           
           theorem optBase : Aopt *ᵥ (![0] : Fin 1 → ℚ) ≤ bopt := by
             change ∀ i, (Aopt *ᵥ (![0] : Fin 1 → ℚ)) i ≤ bopt i
-            decide
+            decide +kernel
           
           theorem optJoint : finJointMatrix Aopt bopt copt *ᵥ zopt ≤ finJointRhs bopt copt := by
             change ∀ i, (finJointMatrix Aopt bopt copt *ᵥ zopt) i ≤ finJointRhs bopt copt i
-            decide
+            decide +kernel
           
           noncomputable def optReply : OptimizationReply Aopt bopt copt :=
             finishFinite Aopt bopt copt ![0] optBase (.feasible zopt optJoint)
           
-          theorem optValue : copt ⬝ᵥ (![3/2] : Fin 1 → ℚ) = (3 : ℚ)/2 := by decide
+          theorem optValue : copt ⬝ᵥ (![3/2] : Fin 1 → ℚ) = (3 : ℚ)/2 := by decide +kernel
           
           theorem rejectWrongOpt :
               ¬ ∀ i, (finJointMatrix Aopt bopt copt *ᵥ (![3/2, 0, 1/2] : Fin 3 → ℚ)) i ≤ finJointRhs bopt copt i := by
-            decide
+            decide +kernel
           
           def Arun : Matrix (Fin 1) (Fin 1) ℚ := !![-2]
           def brun : Fin 1 → ℚ := ![0]
@@ -177,7 +177,7 @@ jobs:
           
           theorem runBase : Arun *ᵥ (![0] : Fin 1 → ℚ) ≤ brun := by
             change ∀ i, (Arun *ᵥ (![0] : Fin 1 → ℚ)) i ≤ brun i
-            decide
+            decide +kernel
           
           theorem one_le_rank_of_corner {m n : ℕ} (A : Matrix (Fin m) (Fin n) ℚ)
               (i : Fin m) (j : Fin n) (h : A i j ≠ 0) : 1 ≤ A.rank := by
@@ -193,21 +193,21 @@ jobs:
           theorem runCert : SparseCertificate Mrun hrun srun := by
             refine ⟨?_, ?_, ?_, ?_⟩
             · change ∀ i, (0 : ℚ) ≤ srun i
-              decide
+              decide +kernel
             · funext j
               rw [Pi.zero_apply]
-              have h : ∀ j, (Mrunᵀ *ᵥ srun) j = 0 := by decide
+              have h : ∀ j, (Mrunᵀ *ᵥ srun) j = 0 := by decide +kernel
               exact h j
-            · decide
-            · have hc : (Finset.univ.filter fun i => srun i ≠ 0).card = 2 := by decide
-              have hr := one_le_rank_of_corner Mrun 0 0 (by decide)
+            · decide +kernel
+            · have hc : (Finset.univ.filter fun i => srun i ≠ 0).card = 2 := by decide +kernel
+              have hr := one_le_rank_of_corner Mrun 0 0 (by decide +kernel)
               omega
           
           noncomputable def runReply : OptimizationReply Arun brun crun :=
             finishFinite Arun brun crun ![0] runBase (.infeasible srun runCert)
           
           theorem runRay : (∀ i, (Arun *ᵥ (![1/3] : Fin 1 → ℚ)) i ≤ 0) ∧
-              crun ⬝ᵥ (![1/3] : Fin 1 → ℚ) = 1 := by decide
+              crun ⬝ᵥ (![1/3] : Fin 1 → ℚ) = 1 := by decide +kernel
           
           def Ainf : Matrix (Fin 2) (Fin 1) ℚ := !![1; -1]
           def binf : Fin 2 → ℚ := ![0, -1]
@@ -216,13 +216,13 @@ jobs:
           theorem infCert : SparseCertificate Ainf binf yinf := by
             refine ⟨?_, ?_, ?_, ?_⟩
             · change ∀ i, (0 : ℚ) ≤ yinf i
-              decide
+              decide +kernel
             · funext j
-              have h : ∀ j, (Ainfᵀ *ᵥ yinf) j = 0 := by decide
+              have h : ∀ j, (Ainfᵀ *ᵥ yinf) j = 0 := by decide +kernel
               exact h j
-            · decide
-            · have hc : (Finset.univ.filter fun i => yinf i ≠ 0).card = 2 := by decide
-              have hr := one_le_rank_of_corner Ainf 0 0 (by decide)
+            · decide +kernel
+            · have hc : (Finset.univ.filter fun i => yinf i ≠ 0).card = 2 := by decide +kernel
+              have hr := one_le_rank_of_corner Ainf 0 0 (by decide +kernel)
               omega
           
           def infReply : FeasibilityReply Ainf binf := .infeasible yinf infCert
