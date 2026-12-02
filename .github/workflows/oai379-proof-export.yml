@@ -1,0 +1,191 @@
+name: Pinned public OAI379 proof export
+'on':
+  push:
+    branches:
+      - proof-export-oai379
+    paths:
+      - '.github/workflows/oai379-proof-export.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oai379-pinned-public-exports
+  cancel-in-progress: false
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Export exact publisher proofs
+        shell: bash
+        run: |
+          python3 -u - <<'PY'
+          # Public proof export only. No account credentials or private inputs.
+          from pathlib import Path
+          import hashlib, json, os, re, shutil, signal, subprocess, sys, tarfile, time, traceback
+          OUT=Path(os.environ['RUNNER_TEMP'])/'oai379_independent_exports'
+          OUT.mkdir(exist_ok=False)
+          WORK=Path(os.environ['RUNNER_TEMP'])/'oai379_build'
+          LOG=OUT/'replay.log'
+          PIN='3344da59991ed94f9ba711217b29c1d760badfa6'
+          EXP='076e8e57707e813375e8f9da8bf989799ace9680'
+          LPIN='5045d0056413266e57c625dcd7c365b10e377c52'
+          LDIG='47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4'
+          pre='OAI.Computability.VPVNP.'
+          targets=[
+           ('segments',pre+'CompressorShrinkPassSegments',pre+'CompressorRecords.ShrinkScheduledRun.ofSources','b9e8b14ff8f848b9a834459d3599b9777c0edab5d5ca551cd00977a28dfac17c'),
+           ('final',pre+'FixedPaperPairCompiler',pre+'FixedProgramDiagonal.Program.paperPairCompiler','4f8dba6ade6dfebbaff96f6f1117bcd41002eda506e61e2a4782b79b8accd275')
+          ]
+          env=os.environ.copy()
+          env.pop('LEAN_PATH',None)
+          env.update(GIT_TERMINAL_PROMPT='0',MATHLIB_NO_CACHE_ON_UPDATE='1',MATHLIB_CACHE_DIR=str(WORK/'mathlib-cache'),XDG_CACHE_HOME=str(WORK/'cache'))
+          sha=lambda f: hashlib.file_digest(open(f,'rb'),'sha256').hexdigest()
+          stage='initial'
+          record={'status':'NOT_VERIFIED','publisher_commit':PIN,'lean_commit':LPIN,'exporter_commit':EXP,'independent_replay':False}
+          def run(cmd,cwd=None,seconds=900):
+           print('BEGIN',stage,cmd[:4],flush=True)
+           end=time.monotonic()+seconds
+           with LOG.open('ab') as f:
+            f.write(('$ '+repr(cmd)+'\n').encode());f.flush();offset=f.tell()
+            p=subprocess.Popen(cmd,cwd=cwd,env=env,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
+            try:
+             while True:
+              left=end-time.monotonic()
+              if left<=0:raise subprocess.TimeoutExpired(cmd,seconds)
+              try: code=p.wait(timeout=min(60,left));break
+              except subprocess.TimeoutExpired: pass
+              with LOG.open('rb') as g:
+               g.seek(max(0,LOG.stat().st_size-4096));print('PROGRESS',stage,g.read().decode(errors='replace').splitlines()[-2:],flush=True)
+            finally:
+             if p.poll() is None:os.killpg(p.pid,signal.SIGKILL);p.wait()
+           print('EXIT',stage,code,flush=True)
+           if code: raise subprocess.CalledProcessError(code,cmd)
+           return offset
+          def get(url,d):run(['curl','-fsSL','--retry','2',url,'-o',str(d)],seconds=1200)
+          def checkout(dst,url,pin,sparse=None):
+           dst.mkdir()
+           for c in [['git','init','-q']]+([['git','sparse-checkout','set',sparse]] if sparse else [])+[
+               ['git','remote','add','origin',url],['git','fetch','--depth=1','--filter=blob:none','origin',pin],
+               ['git','checkout','--detach','FETCH_HEAD']]:run(c,dst,1200)
+           assert head(dst)==pin
+          def head(p):
+           return subprocess.check_output(['git','rev-parse','HEAD'],cwd=p,env=env,text=True).strip()
+          def export(exe,mod,theorem,dst,cwd,seconds=1200):
+           import zstandard
+           dst=OUT/dst
+           part=dst.with_suffix(dst.suffix+'.partial')
+           log=LOG.open('ab')
+           cmd=(['lake','env'] if cwd else [])+[str(exe),mod,'--',theorem]
+           log.write(('$ '+repr(cmd)+'\n').encode());log.flush()
+           p=subprocess.Popen(cmd,cwd=cwd,env=env,stdout=subprocess.PIPE,stderr=log,start_new_session=True)
+           # Timer terminates a stalled Pipe read without weakening the verifier.
+           import threading
+           timer=threading.Timer(seconds,lambda: os.killpg(p.pid,signal.SIGKILL) if p.poll() is None else None)
+           timer.daemon=True; timer.start()
+           try:
+            with part.open('wb') as f:
+             zstandard.ZstdCompressor(level=4).copy_stream(p.stdout,f)
+            code=p.wait()
+            if code: raise subprocess.CalledProcessError(code,cmd)
+           finally:
+            if p.poll() is None:os.killpg(p.pid,signal.SIGKILL);p.wait()
+            timer.cancel();log.close()
+           assert part.stat().st_size>100
+           part.replace(dst)
+           return {'file':dst.name,'sha256':sha(dst),'bytes':dst.stat().st_size,'module':mod,'theorem':theorem}
+          try:
+           WORK.mkdir(parents=True,exist_ok=False)
+           ram=int(next(x.split()[1] for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemTotal:')))*1024
+           print('RUNNER_RESOURCES',ram,shutil.disk_usage(WORK).free,flush=True)
+           assert ram>=13*2**30 and shutil.disk_usage(WORK).free>=11*2**30
+           stage='lean_4_34_1'
+           z=WORK/'lean.tar.zst'; get('https://github.com/leanprover/lean4/releases/download/v4.34.1/lean-4.34.1-linux.tar.zst',z)
+           assert sha(z)==LDIG
+           try: import zstandard
+           except ImportError:
+            run([sys.executable,'-m','pip','install','--disable-pip-version-check','zstandard==0.25.0'],seconds=360)
+            import zstandard
+           with z.open('rb') as src,zstandard.ZstdDecompressor().stream_reader(src) as reader,tarfile.open(fileobj=reader,mode='r|') as tf:
+            tf.extractall(WORK,filter='data')
+           z.unlink()
+           env['PATH']=str(WORK/'lean-4.34.1-linux/bin')+':'+env['PATH']
+           v=subprocess.check_output(['lean','--version'],env=env,text=True).strip()
+           assert 'version 4.34.1' in v and LPIN in v
+           record['lean']=v
+           stage='pinned_exporter'
+           exporter=WORK/'exporter'; checkout(exporter,'https://github.com/leanprover/lean4export.git',EXP)
+           assert (exporter/'lean-toolchain').read_text().strip()=='leanprover/lean4:v4.34.0'
+           run(['lake','-Kjobs=2','build'],exporter,1200)
+           exe=exporter/'.lake/build/bin/lean4export'
+           assert exe.is_file()
+           record['exporter_sha256']=sha(exe)
+           record['control']=export(exe,'Init','Nat.add_comm','control.ndjson.zst',None)
+           stage='pinned_publisher'
+           repo=WORK/'publisher'; checkout(repo,'https://github.com/openai/math.git',PIN,'lean')
+           cwd=repo/'lean'
+           for label,mod,theorem,digest in targets:
+            assert sha(cwd.joinpath(*mod.split('.')).with_suffix('.lean'))==digest
+           manifest=cwd/'lake-manifest.json'
+           md='b0848e3682e0e50761a717d4ea92a40321db8d695a22d3790b3e8b8b13814168'
+           assert sha(manifest)==md
+           stage='publisher_patches'
+           run(['lake','update'],cwd,1800)
+           assert sha(manifest)==md
+           pk=cwd/'.lake/packages'
+           assert head(pk/'mathlib')=='d13f23b723b8a846827a245b89c10fc7d3f11612'
+           assert head(pk/'lemmata')=='a2dd430f283febd755a6ee6932d0b0fdabfb330c'
+           patch=cwd/'patches/lemmata-lean4341.patch'
+           assert sha(patch)=='03c3d26c90116e66b41d7ba0141b7792c80ae24eb23109adbcde80a42263c051'
+           run(['git','apply','--reverse','--check',str(patch)],pk/'lemmata')
+           for p,h in {
+           'FiniteIdentity.lean':'7645a34795cba0704e2b1046bae8e3ed7be2ca436c0ea73956653043b047614c',
+           'MatchingResidue.lean':'0ed641f0cd29c7304168e1a1289a1fe5359eb9de832a966f95159c73e72f0574'
+           }.items(): assert sha(pk/'lemmata/lean/Lemmata/FockCircuits'/p)==h
+           stage='publisher_cache'
+           cache_roots=['/'.join(mod.split('.'))+'.lean' for _,mod,_,_ in targets]
+           run(['lake','-Kjobs=1','exe','cache','get',*cache_roots],cwd,3600)
+           shutil.rmtree(WORK/'mathlib-cache',ignore_errors=True)
+           print('POST_CACHE_FREE_BYTES',shutil.disk_usage(WORK).free,flush=True)
+           record['exports']={}
+           for label,mod,theorem,digest in targets:
+            stage=label+'_build'
+            run(['lake','-Kjobs=1','build','+'+mod],cwd,14400)
+            assert sha(cwd.joinpath(*mod.split('.')).with_suffix('.lean'))==digest
+            stage=label+'_scope'
+            probe=OUT/(label+'_scope.lean')
+            probe.write_text('import '+mod+'\n#check '+theorem+'\n#print axioms '+theorem+'\n')
+            off=run(['lake','env','lean',str(probe)],cwd,900)
+            with LOG.open('rb') as fp:
+             fp.seek(off);value=fp.read().decode(errors='replace')
+            m=re.search(re.escape(theorem)+r"'?\s+depends on axioms:\s*\[([^]]*)\]",value)
+            assert m and 'sorryAx' not in value
+            ax=sorted(a.strip() for a in m.group(1).split(',') if a.strip())
+            assert set(ax)=={'Classical.choice','Quot.sound','propext'}
+            stage=label+'_export'
+            record['exports'][label]=export(exe,mod,theorem,label+'.ndjson.zst',cwd)|{'source_sha256':digest,'axioms':ax}
+            (OUT/'receipt_checkpoint.json').write_text(json.dumps(record,sort_keys=True,indent=2))
+           record['status']='EXPORTS_READY_FOR_INDEPENDENT_VERIFICATION'
+          except Exception as e:
+           record.update(failed_stage=stage,failure=type(e).__name__+': '+str(e))
+           (OUT/'failure.txt').write_text(traceback.format_exc())
+          finally:
+           if LOG.exists():record['log_sha256']=sha(LOG)
+           (OUT/'receipt.json').write_text(json.dumps(record,sort_keys=True,indent=2))
+           print('REPLAY_EXPORT_TERMINAL',json.dumps(record,sort_keys=True),flush=True)
+
+          if record['status']!='EXPORTS_READY_FOR_INDEPENDENT_VERIFICATION':sys.exit(1)
+          PY
+      - name: Preserve terminal proof and intermediate receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oai379-pinned-public-proof-exports
+          path: |
+            ${{ runner.temp }}/oai379_independent_exports/*.zst
+            ${{ runner.temp }}/oai379_independent_exports/*.json
+            ${{ runner.temp }}/oai379_independent_exports/*.lean
+            ${{ runner.temp }}/oai379_independent_exports/*.log
+            ${{ runner.temp }}/oai379_independent_exports/failure.txt
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
