@@ -16,17 +16,40 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
-      - name: Export exact publisher proofs
+      - name: Record runner resources before computation
         shell: bash
         run: |
-          python3 -u - <<'PY'
+          set -euo pipefail
+          out="$RUNNER_TEMP/oai379_independent_exports"
+          mkdir -p "$out"
+          { printf 'input: public proof sources only\n'; uname -srm; df -B1 "$RUNNER_TEMP"; grep -E '^(MemTotal|SwapTotal):' /proc/meminfo; } > "$out/runner_preflight.txt"
+      - name: Preserve runner diagnostics
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oai379-runner-preflight
+          path: ${{ runner.temp }}/oai379_independent_exports/runner_preflight.txt
+          retention-days: 3
+          if-no-files-found: error
+      - name: Prepare pinned proof toolchain
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/oai379_export.py" <<'PY'
           # Public proof export only. No account credentials or private inputs.
           from pathlib import Path
           import hashlib, json, os, re, shutil, signal, subprocess, sys, tarfile, time, traceback
           OUT=Path(os.environ['RUNNER_TEMP'])/'oai379_independent_exports'
-          OUT.mkdir(exist_ok=False)
+          OUT.mkdir(exist_ok=True)
+          PHASE=sys.argv[1]
+          assert PHASE in ('setup','segments','final')
           WORK=Path(os.environ['RUNNER_TEMP'])/'oai379_build'
-          LOG=OUT/'replay.log'
+          LOG=OUT/(PHASE+'_replay.log')
+          DEADLINE=OUT/'deadline.txt'
+          if PHASE=='setup': DEADLINE.write_text(str(time.monotonic()+270*60))
+          limit=float(DEADLINE.read_text())
+          def bound(n):
+           left=limit-time.monotonic()
+           if left<60:raise TimeoutError('Reserved wall time for artifact upload')
+           return min(n,left-25)
           PIN='3344da59991ed94f9ba711217b29c1d760badfa6'
           EXP='076e8e57707e813375e8f9da8bf989799ace9680'
           LPIN='5045d0056413266e57c625dcd7c365b10e377c52'
@@ -44,7 +67,7 @@ jobs:
           record={'status':'NOT_VERIFIED','publisher_commit':PIN,'lean_commit':LPIN,'exporter_commit':EXP,'independent_replay':False}
           def run(cmd,cwd=None,seconds=900):
            print('BEGIN',stage,cmd[:4],flush=True)
-           end=time.monotonic()+seconds
+           end=time.monotonic()+bound(seconds)
            with LOG.open('ab') as f:
             f.write(('$ '+repr(cmd)+'\n').encode());f.flush();offset=f.tell()
             p=subprocess.Popen(cmd,cwd=cwd,env=env,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
@@ -80,7 +103,7 @@ jobs:
            p=subprocess.Popen(cmd,cwd=cwd,env=env,stdout=subprocess.PIPE,stderr=log,start_new_session=True)
            # Timer terminates a stalled Pipe read without weakening the verifier.
            import threading
-           timer=threading.Timer(seconds,lambda: os.killpg(p.pid,signal.SIGKILL) if p.poll() is None else None)
+           timer=threading.Timer(bound(seconds),lambda: os.killpg(p.pid,signal.SIGKILL) if p.poll() is None else None)
            timer.daemon=True; timer.start()
            try:
             with part.open('wb') as f:
@@ -94,60 +117,85 @@ jobs:
            part.replace(dst)
            return {'file':dst.name,'sha256':sha(dst),'bytes':dst.stat().st_size,'module':mod,'theorem':theorem}
           try:
-           WORK.mkdir(parents=True,exist_ok=False)
-           ram=int(next(x.split()[1] for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemTotal:')))*1024
-           print('RUNNER_RESOURCES',ram,shutil.disk_usage(WORK).free,flush=True)
-           assert ram>=13*2**30 and shutil.disk_usage(WORK).free>=11*2**30
-           stage='lean_4_34_1'
-           z=WORK/'lean.tar.zst'; get('https://github.com/leanprover/lean4/releases/download/v4.34.1/lean-4.34.1-linux.tar.zst',z)
-           assert sha(z)==LDIG
-           try: import zstandard
-           except ImportError:
-            run([sys.executable,'-m','pip','install','--disable-pip-version-check','zstandard==0.25.0'],seconds=360)
-            import zstandard
-           with z.open('rb') as src,zstandard.ZstdDecompressor().stream_reader(src) as reader,tarfile.open(fileobj=reader,mode='r|') as tf:
-            tf.extractall(WORK,filter='data')
-           z.unlink()
-           env['PATH']=str(WORK/'lean-4.34.1-linux/bin')+':'+env['PATH']
-           v=subprocess.check_output(['lean','--version'],env=env,text=True).strip()
-           assert 'version 4.34.1' in v and LPIN in v
-           record['lean']=v
-           stage='pinned_exporter'
-           exporter=WORK/'exporter'; checkout(exporter,'https://github.com/leanprover/lean4export.git',EXP)
-           assert (exporter/'lean-toolchain').read_text().strip()=='leanprover/lean4:v4.34.0'
-           run(['lake','-Kjobs=2','build'],exporter,1200)
-           exe=exporter/'.lake/build/bin/lean4export'
-           assert exe.is_file()
-           record['exporter_sha256']=sha(exe)
-           record['control']=export(exe,'Init','Nat.add_comm','control.ndjson.zst',None)
-           stage='pinned_publisher'
-           repo=WORK/'publisher'; checkout(repo,'https://github.com/openai/math.git',PIN,'lean')
-           cwd=repo/'lean'
+           if PHASE=='setup':
+            WORK.mkdir(parents=True,exist_ok=False)
+            ram=int(next(x.split()[1] for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemTotal:')))*1024
+            print('RUNNER_RESOURCES',ram,shutil.disk_usage(WORK).free,flush=True)
+            assert ram>=13*2**30 and shutil.disk_usage(WORK).free>=11*2**30
+            stage='lean_4_34_1'
+            z=WORK/'lean.tar.zst'; get('https://github.com/leanprover/lean4/releases/download/v4.34.1/lean-4.34.1-linux.tar.zst',z)
+            assert sha(z)==LDIG
+            try: import zstandard
+            except ImportError:
+             run([sys.executable,'-m','pip','install','--disable-pip-version-check','zstandard==0.25.0'],seconds=360)
+             import zstandard
+            with z.open('rb') as src,zstandard.ZstdDecompressor().stream_reader(src) as reader,tarfile.open(fileobj=reader,mode='r|') as tf:
+             tf.extractall(WORK,filter='data')
+            z.unlink()
+            env['PATH']=str(WORK/'lean-4.34.1-linux/bin')+':'+env['PATH']
+            v=subprocess.check_output(['lean','--version'],env=env,text=True).strip()
+            assert 'version 4.34.1' in v and LPIN in v
+            record['lean']=v
+            stage='pinned_exporter'
+            exporter=WORK/'exporter'; checkout(exporter,'https://github.com/leanprover/lean4export.git',EXP)
+            assert (exporter/'lean-toolchain').read_text().strip()=='leanprover/lean4:v4.34.0'
+            run(['lake','-Kjobs=2','build'],exporter,1200)
+            exe=exporter/'.lake/build/bin/lean4export'
+            assert exe.is_file()
+            record['exporter_sha256']=sha(exe)
+            record['control']=export(exe,'Init','Nat.add_comm','control.ndjson.zst',None)
+            stage='pinned_publisher'
+            repo=WORK/'publisher'; checkout(repo,'https://github.com/openai/math.git',PIN,'lean')
+            cwd=repo/'lean'
+            for label,mod,theorem,digest in targets:
+             assert sha(cwd.joinpath(*mod.split('.')).with_suffix('.lean'))==digest
+            manifest=cwd/'lake-manifest.json'
+            md='b0848e3682e0e50761a717d4ea92a40321db8d695a22d3790b3e8b8b13814168'
+            assert sha(manifest)==md
+            stage='publisher_patches'
+            run(['lake','update'],cwd,1800)
+            assert sha(manifest)==md
+            pk=cwd/'.lake/packages'
+            assert head(pk/'mathlib')=='d13f23b723b8a846827a245b89c10fc7d3f11612'
+            assert head(pk/'lemmata')=='a2dd430f283febd755a6ee6932d0b0fdabfb330c'
+            patch=cwd/'patches/lemmata-lean4341.patch'
+            assert sha(patch)=='03c3d26c90116e66b41d7ba0141b7792c80ae24eb23109adbcde80a42263c051'
+            run(['git','apply','--reverse','--check',str(patch)],pk/'lemmata')
+            for p,h in {
+            'FiniteIdentity.lean':'7645a34795cba0704e2b1046bae8e3ed7be2ca436c0ea73956653043b047614c',
+            'MatchingResidue.lean':'0ed641f0cd29c7304168e1a1289a1fe5359eb9de832a966f95159c73e72f0574'
+            }.items(): assert sha(pk/'lemmata/lean/Lemmata/FockCircuits'/p)==h
+            record['exports']={}
+           elif PHASE=='segments':
+            stage='load_setup_checkpoint'
+            env['PATH']=str(WORK/'lean-4.34.1-linux/bin')+':'+env['PATH']
+            exe=WORK/'exporter/.lake/build/bin/lean4export'
+            cwd=WORK/'publisher/lean'
+            saved=json.loads((OUT/'setup_receipt.json').read_text())
+            assert saved['status']=='SETUP_READY_FOR_EXACT_BUILD'
+            assert (saved['publisher_commit'],saved['lean_commit'],saved['exporter_commit'])==(PIN,LPIN,EXP)
+            assert head(cwd)==PIN and sha(exe)==saved['exporter_sha256']
+            control=OUT/saved['control']['file']
+            assert control.stat().st_size==saved['control']['bytes'] and sha(control)==saved['control']['sha256']
+            record.update(saved,status='NOT_VERIFIED')
+            stage='publisher_cache'
+            cache_roots=['/'.join(mod.split('.'))+'.lean' for _,mod,_,_ in targets]
+            run(['lake','-Kjobs=1','exe','cache','get',*cache_roots],cwd,3600)
+            shutil.rmtree(WORK/'mathlib-cache',ignore_errors=True)
+            print('POST_CACHE_FREE_BYTES',shutil.disk_usage(WORK).free,flush=True)
+           else:
+            env['PATH']=str(WORK/'lean-4.34.1-linux/bin')+':'+env['PATH']
+            exe=WORK/'exporter/.lake/build/bin/lean4export'
+            cwd=WORK/'publisher/lean'
+            saved=json.loads((OUT/'segments_receipt.json').read_text())
+            assert saved['status']=='SEGMENTS_READY_FOR_INDEPENDENT_VERIFICATION'
+            assert (saved['publisher_commit'],saved['lean_commit'],saved['exporter_commit'])==(PIN,LPIN,EXP)
+            assert sha(exe)==saved['exporter_sha256']
+            for t in (saved['control'],saved['exports']['segments']):
+             f=OUT/t['file']; assert f.stat().st_size==t['bytes'] and sha(f)==t['sha256']
+            record.update(saved,status='NOT_VERIFIED')
            for label,mod,theorem,digest in targets:
-            assert sha(cwd.joinpath(*mod.split('.')).with_suffix('.lean'))==digest
-           manifest=cwd/'lake-manifest.json'
-           md='b0848e3682e0e50761a717d4ea92a40321db8d695a22d3790b3e8b8b13814168'
-           assert sha(manifest)==md
-           stage='publisher_patches'
-           run(['lake','update'],cwd,1800)
-           assert sha(manifest)==md
-           pk=cwd/'.lake/packages'
-           assert head(pk/'mathlib')=='d13f23b723b8a846827a245b89c10fc7d3f11612'
-           assert head(pk/'lemmata')=='a2dd430f283febd755a6ee6932d0b0fdabfb330c'
-           patch=cwd/'patches/lemmata-lean4341.patch'
-           assert sha(patch)=='03c3d26c90116e66b41d7ba0141b7792c80ae24eb23109adbcde80a42263c051'
-           run(['git','apply','--reverse','--check',str(patch)],pk/'lemmata')
-           for p,h in {
-           'FiniteIdentity.lean':'7645a34795cba0704e2b1046bae8e3ed7be2ca436c0ea73956653043b047614c',
-           'MatchingResidue.lean':'0ed641f0cd29c7304168e1a1289a1fe5359eb9de832a966f95159c73e72f0574'
-           }.items(): assert sha(pk/'lemmata/lean/Lemmata/FockCircuits'/p)==h
-           stage='publisher_cache'
-           cache_roots=['/'.join(mod.split('.'))+'.lean' for _,mod,_,_ in targets]
-           run(['lake','-Kjobs=1','exe','cache','get',*cache_roots],cwd,3600)
-           shutil.rmtree(WORK/'mathlib-cache',ignore_errors=True)
-           print('POST_CACHE_FREE_BYTES',shutil.disk_usage(WORK).free,flush=True)
-           record['exports']={}
-           for label,mod,theorem,digest in targets:
+            if label!=PHASE:continue
             stage=label+'_build'
             run(['lake','-Kjobs=1','build','+'+mod],cwd,14400)
             assert sha(cwd.joinpath(*mod.split('.')).with_suffix('.lean'))==digest
@@ -163,29 +211,64 @@ jobs:
             assert set(ax)=={'Classical.choice','Quot.sound','propext'}
             stage=label+'_export'
             record['exports'][label]=export(exe,mod,theorem,label+'.ndjson.zst',cwd)|{'source_sha256':digest,'axioms':ax}
-            (OUT/'receipt_checkpoint.json').write_text(json.dumps(record,sort_keys=True,indent=2))
-           record['status']='EXPORTS_READY_FOR_INDEPENDENT_VERIFICATION'
+            (OUT/(PHASE+'_checkpoint.json')).write_text(json.dumps(record,sort_keys=True,indent=2))
+           record['status']={'setup':'SETUP_READY_FOR_EXACT_BUILD','segments':'SEGMENTS_READY_FOR_INDEPENDENT_VERIFICATION','final':'EXPORTS_READY_FOR_INDEPENDENT_VERIFICATION'}[PHASE]
           except Exception as e:
            record.update(failed_stage=stage,failure=type(e).__name__+': '+str(e))
-           (OUT/'failure.txt').write_text(traceback.format_exc())
+           (OUT/(PHASE+'_failure.txt')).write_text(traceback.format_exc())
           finally:
            if LOG.exists():record['log_sha256']=sha(LOG)
-           (OUT/'receipt.json').write_text(json.dumps(record,sort_keys=True,indent=2))
+           (OUT/(PHASE+'_receipt.json')).write_text(json.dumps(record,sort_keys=True,indent=2))
            print('REPLAY_EXPORT_TERMINAL',json.dumps(record,sort_keys=True),flush=True)
-
-          if record['status']!='EXPORTS_READY_FOR_INDEPENDENT_VERIFICATION':sys.exit(1)
+          
+          if record['status'] not in ('SETUP_READY_FOR_EXACT_BUILD','EXPORTS_READY_FOR_INDEPENDENT_VERIFICATION','SEGMENTS_READY_FOR_INDEPENDENT_VERIFICATION'):sys.exit(1)
           PY
-      - name: Preserve terminal proof and intermediate receipts
+          python3 -u "$RUNNER_TEMP/oai379_export.py" setup
+      - name: Preserve setup checkpoint
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: oai379-pinned-public-proof-exports
+          name: oai379-setup-checkpoint
           path: |
-            ${{ runner.temp }}/oai379_independent_exports/*.zst
-            ${{ runner.temp }}/oai379_independent_exports/*.json
-            ${{ runner.temp }}/oai379_independent_exports/*.lean
-            ${{ runner.temp }}/oai379_independent_exports/*.log
-            ${{ runner.temp }}/oai379_independent_exports/failure.txt
+            ${{ runner.temp }}/oai379_independent_exports/control.ndjson.zst
+            ${{ runner.temp }}/oai379_independent_exports/setup_receipt.json
+            ${{ runner.temp }}/oai379_independent_exports/setup_replay.log
+            ${{ runner.temp }}/oai379_independent_exports/setup_failure.txt
           compression-level: 0
           retention-days: 3
-          if-no-files-found: error
+          if-no-files-found: warn
+      - name: Build and export segments checkpoint
+        shell: bash
+        run: python3 -u "$RUNNER_TEMP/oai379_export.py" segments
+      - name: Preserve segments-checkpoint
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oai379-segments-checkpoint
+          path: |
+            ${{ runner.temp }}/oai379_independent_exports/control.ndjson.zst
+            ${{ runner.temp }}/oai379_independent_exports/segments.ndjson.zst
+            ${{ runner.temp }}/oai379_independent_exports/segments*.json
+            ${{ runner.temp }}/oai379_independent_exports/segments*.lean
+            ${{ runner.temp }}/oai379_independent_exports/segments*.log
+            ${{ runner.temp }}/oai379_independent_exports/segments_failure.txt
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: warn
+      - name: Build final compiler proof
+        shell: bash
+        run: python3 -u "$RUNNER_TEMP/oai379_export.py" final
+      - name: Preserve final-export
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oai379-final-export
+          path: |
+            ${{ runner.temp }}/oai379_independent_exports/final.ndjson.zst
+            ${{ runner.temp }}/oai379_independent_exports/final*.json
+            ${{ runner.temp }}/oai379_independent_exports/final*.lean
+            ${{ runner.temp }}/oai379_independent_exports/final*.log
+            ${{ runner.temp }}/oai379_independent_exports/final_failure.txt
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: warn
