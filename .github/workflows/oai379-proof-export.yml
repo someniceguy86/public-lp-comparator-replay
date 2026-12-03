@@ -1,4 +1,4 @@
-name: Pinned public OAI379 dependency checkpoint (Lemmata layout fix)
+name: Pinned public OAI379 final compiler frontier (cut excluded)
 'on':
   push:
     branches:
@@ -14,7 +14,7 @@ concurrency:
 jobs:
   export:
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 350
     steps:
       - name: Record runner resources before computation
         shell: bash
@@ -44,7 +44,7 @@ jobs:
           WORK=Path(os.environ['RUNNER_TEMP'])/'oai379_build'
           LOG=OUT/(PHASE+'_replay.log')
           DEADLINE=OUT/'deadline.txt'
-          if PHASE=='setup': DEADLINE.write_text(str(time.monotonic()+270*60))
+          if PHASE=='setup': DEADLINE.write_text(str(time.monotonic()+320*60))
           limit=float(DEADLINE.read_text())
           def bound(n):
            left=limit-time.monotonic()
@@ -452,7 +452,7 @@ jobs:
             Mathlib.Topology.UnitInterval
             '''.split()
             assert hashlib.sha256(('\n'.join(cache_roots)+'\n').encode()).hexdigest()=='a8e13616b6a67f8a4ccbb5da221fa9ba3755258e6776024c601e4fa28be20395'
-            cache(cwd,cache_roots,['Mathlib/Algebra/Algebra/Basic.olean','Mathlib/Algebra/BigOperators/Group/Finset/Powerset.olean'])
+            cache(cwd,['Mathlib'],['Mathlib.olean','Mathlib/Algebra/Algebra/Basic.olean','Mathlib/Algebra/BigOperators/Group/Finset/Powerset.olean'])
             print('POST_CACHE_FREE_BYTES',shutil.disk_usage(WORK).free,flush=True)
            if PHASE=='segments':
             label,mod,theorem,digest=targets[0]
@@ -470,10 +470,35 @@ jobs:
             target=cwd.joinpath(*mod.split('.')).with_suffix('.lean')
             objectpath=cwd/'.lake/build/lib/lean'/Path(*mod.split('.')).with_suffix('.olean')
             assert not objectpath.exists() and sha(target)==digest
+            frontier={
+             pre+'CompressorRefreshEmitter':'ba107451d33314dbec70dd8fcec731b530f5157e0b7673adf57ea304358b7ed8',
+             pre+'CompressorShrinkCurrentBounds':'59d67ac3baafb601ae64675a832be58fd931cd8dd41a2f50daf8c90fed81d1f0',
+             pre+'FixedPaperActualRows':'b0bfcdd336ca21ba413b0fedbcdd16b7ab7b5f540cb186738b04810c4068d9ed',
+            }
+            def src(n):return cwd.joinpath(*n.split('.')).with_suffix('.lean')
+            def closure(roots):
+             todo=list(roots);seen=set()
+             pat=re.compile(rb'^\s*(?:(?:public|private|meta|all)\s+)*import\s+(?:all\s+)?(OAI(?:\.[A-Za-z_0-9]+)+)',re.M)
+             while todo:
+              n=todo.pop()
+              if n in seen:continue
+              seen.add(n);todo.extend(m.decode() for m in pat.findall(src(n).read_bytes()))
+             return seen
+            finalmod=targets[1][1]
+            known=closure([mod])
+            whole=closure([finalmod])
+            safe=closure(frontier)
+            assert (len(known),len(whole),len(safe-known))==(1634,3174,1535)
+            assert mod not in safe and finalmod not in safe and safe<=whole
+            assert all(sha(src(n))==h for n,h in frontier.items())
+            finalobj=cwd/'.lake/build/lib/lean'/Path(*finalmod.split('.')).with_suffix('.olean')
+            frontier_objs=[cwd/'.lake/build/lib/lean'/Path(*n.split('.')).with_suffix('.olean') for n in frontier]
+            assert not finalobj.exists() and not any(p.exists() for p in frontier_objs)
+            record['frontier']={'roots':frontier,'static_whole':len(whole),'static_new_beyond_segments':len(safe-known),'cut_excluded':True,'final_target_excluded':True}
             record['resource_before']=resources('before '+stage)
-            run(['lake','build','+'+mod+':deps','-o',str(mapping)],cwd,14400)
+            run(['lake','build',*('+'+n for n in frontier),'-o',str(mapping)],cwd,14400)
             record['resource_after']=resources('after '+stage)
-            assert mapping.is_file() and mapping.stat().st_size and not objectpath.exists()
+            assert mapping.is_file() and mapping.stat().st_size and not objectpath.exists() and not finalobj.exists() and all(p.is_file() for p in frontier_objs)
             assert sha(target)==digest
             stage='stage_dependencies'
             run(['lake','cache','stage',str(mapping),str(depdir)],cwd,1200)
@@ -481,8 +506,8 @@ jobs:
             assert len(archives)>100 and (depdir/'outputs.jsonl').stat().st_size
             assert all(p.is_file() and not p.is_symlink() and p.stat().st_size for p in archives)
             stage='freshness_no_build'
-            run(['lake','--no-build','build','+'+mod+':deps'],cwd,1200)
-            assert not objectpath.exists()
+            run(['lake','--no-build','build',*('+'+n for n in frontier)],cwd,1200)
+            assert not objectpath.exists() and not finalobj.exists()
             stage='bundle_dependencies'
             # Public package outputs only; Mathlib is restored separately from its pinned cache.
             lemfiles=sorted(p for p in lem.rglob('*') if p.is_file() and p.name.endswith(('.olean','.olean.private','.olean.server','.ilean')))
@@ -505,10 +530,10 @@ jobs:
             with tarfile.open(temp,mode='w',format=tarfile.PAX_FORMAT,dereference=True) as tar:
              for p,n in depfiles: tar.add(p,arcname=n,recursive=False)
             temp.replace(archive)
-            record['dependency_checkpoint']={'module':mod,'source_sha256':digest,'root_cache_count':len(archives),
+            record['dependency_checkpoint']={'module':finalmod,'excluded_cut_module':mod,'excluded_cut_source_sha256':digest,'source_sha256':targets[1][3],'root_cache_count':len(archives),
               'lemmata_file_count':len(lemfiles),'target_olean_present':False,'archive_bytes':archive.stat().st_size,
               'archive_sha256':sha(archive),'inventory_sha256':sha(manifest),'mathlib_restore_required':True}
-           record['status']={'setup':'SETUP_READY_FOR_EXACT_BUILD','segments':'DEPENDENCY_CHECKPOINT_READY_NOT_PROOF'}[PHASE]
+           record['status']={'setup':'SETUP_READY_FOR_EXACT_BUILD','segments':'FRONTIER_CHECKPOINT_READY_NOT_PROOF'}[PHASE]
           except Exception as e:
            record['resource_failure']=resources('failure '+stage)
            record.update(failed_stage=stage,failure=type(e).__name__+': '+str(e))
@@ -518,7 +543,7 @@ jobs:
            (OUT/(PHASE+'_receipt.json')).write_text(json.dumps(record,sort_keys=True,indent=2))
            print('REPLAY_EXPORT_TERMINAL',json.dumps(record,sort_keys=True),flush=True)
           
-          if record['status'] not in ('SETUP_READY_FOR_EXACT_BUILD','DEPENDENCY_CHECKPOINT_READY_NOT_PROOF'):sys.exit(1)
+          if record['status'] not in ('SETUP_READY_FOR_EXACT_BUILD','FRONTIER_CHECKPOINT_READY_NOT_PROOF'):sys.exit(1)
           PY
           exec python3 -u "$RUNNER_TEMP/oai379_export.py" setup
       - name: Preserve setup checkpoint
@@ -535,7 +560,7 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
 
-      - name: Compile and stage dependencies without the costly target
+      - name: Compile three final compiler roots without the verified shrinking pass
         id: dependencies
         shell: bash
         run: exec python3 -u "$RUNNER_TEMP/oai379_export.py" segments
@@ -543,7 +568,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: oai379-segments-dependencies
+          name: oai379-final-frontier-dependencies
           path: |
             ${{ runner.temp }}/oai379_independent_exports/segments-deps.tar
             ${{ runner.temp }}/oai379_independent_exports/segments-deps-inventory.json
@@ -555,7 +580,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: oai379-segments-dependency-diagnostics
+          name: oai379-final-frontier-diagnostics
           path: |
             ${{ runner.temp }}/oai379_independent_exports/segments_receipt.json
             ${{ runner.temp }}/oai379_independent_exports/segments_replay.log
