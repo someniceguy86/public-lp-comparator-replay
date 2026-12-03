@@ -65,9 +65,52 @@ jobs:
           sha=lambda f: hashlib.file_digest(open(f,'rb'),'sha256').hexdigest()
           stage='initial'
           record={'status':'NOT_VERIFIED','publisher_commit':PIN,'lean_commit':LPIN,'exporter_commit':EXP,'independent_replay':False}
+          def resources(label,pgid=None):
+           data={}
+           base=Path('/sys/fs/cgroup')
+           try:
+            group=next(line.split(':',2)[2] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::'))
+            candidate=base/group.lstrip('/')
+            if (candidate/'memory.events').is_file(): base=candidate
+           except (OSError,StopIteration): pass
+           for name in ('memory.current','memory.max','memory.peak','memory.events'):
+            try: data[name]=(base/name).read_text().strip().replace('\n','; ')
+            except OSError: pass
+           if pgid is not None:
+            processes={}
+            for fp in Path('/proc').glob('[0-9]*/stat'):
+             try:
+              stat=fp.read_text()
+              i=stat.rindex(')')
+              status,_,gid,*_=stat[i+2:].split(maxsplit=3)
+              if int(gid)==pgid and status!='Z':
+               name=stat[stat.index('(')+1:i]
+               processes[name]=processes.get(name,0)+1
+             except (OSError,ValueError): pass
+            data['processes_by_comm']=processes
+           print('RESOURCE',label,json.dumps(data,sort_keys=True),flush=True)
+           return data
+          class ExternalTermination(Exception): pass
+          def terminate(signum,frame):
+           raise ExternalTermination('Received signal '+str(signum))
+          signal.signal(signal.SIGTERM,terminate)
+          def cache(cwd,roots,sentinels):
+           global stage
+           stage=PHASE+'_mathlib_cache'
+           root=cwd/'.lake/packages/mathlib/.lake/build/lib/lean'
+           before=sum(1 for p in root.rglob('*.olean') if p.is_file())
+           run(['lake','-Kjobs=1','exe','cache','get',*roots],cwd,3600)
+           after=sum(1 for p in root.rglob('*.olean') if p.is_file())
+           checked={p:(root/p).stat().st_size if (root/p).is_file() else 0 for p in sentinels}
+           record['mathlib_cache']={'objects_before':before,'objects_after':after,'sentinel_bytes':checked}
+           print('MATHLIB_CACHE',json.dumps(record['mathlib_cache'],sort_keys=True),flush=True)
+           if not all(checked.values()): raise RuntimeError('Expected Mathlib cache objects not restored')
+           shutil.rmtree(WORK/'mathlib-cache',ignore_errors=True)
           def run(cmd,cwd=None,seconds=900):
            print('BEGIN',stage,cmd[:4],flush=True)
            end=time.monotonic()+bound(seconds)
+           resource_build=stage in ('segments_build','final_build')
+           interval=15 if resource_build else 60
            with LOG.open('ab') as f:
             f.write(('$ '+repr(cmd)+'\n').encode());f.flush();offset=f.tell()
             p=subprocess.Popen(cmd,cwd=cwd,env=env,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
@@ -75,8 +118,10 @@ jobs:
              while True:
               left=end-time.monotonic()
               if left<=0:raise subprocess.TimeoutExpired(cmd,seconds)
-              try: code=p.wait(timeout=min(60,left));break
+              try: code=p.wait(timeout=min(interval,left));break
               except subprocess.TimeoutExpired: pass
+              interval=60
+              if resource_build: resources('during '+stage,p.pid)
               with LOG.open('rb') as g:
                g.seek(max(0,LOG.stat().st_size-4096));print('PROGRESS',stage,g.read().decode(errors='replace').splitlines()[-2:],flush=True)
             finally:
@@ -178,10 +223,236 @@ jobs:
             control=OUT/saved['control']['file']
             assert control.stat().st_size==saved['control']['bytes'] and sha(control)==saved['control']['sha256']
             record.update(saved,status='NOT_VERIFIED')
-            stage='publisher_cache'
-            cache_roots=['/'.join(mod.split('.'))+'.lean' for _,mod,_,_ in targets]
-            run(['lake','-Kjobs=1','exe','cache','get',*cache_roots],cwd,3600)
-            shutil.rmtree(WORK/'mathlib-cache',ignore_errors=True)
+            cache_roots='''
+            Mathlib.Algebra.Algebra.Basic
+            Mathlib.Algebra.Algebra.Rat
+            Mathlib.Algebra.BigOperators.Field
+            Mathlib.Algebra.BigOperators.Fin
+            Mathlib.Algebra.BigOperators.Group.Finset.Basic
+            Mathlib.Algebra.BigOperators.Group.Finset.Piecewise
+            Mathlib.Algebra.BigOperators.Group.Finset.Powerset
+            Mathlib.Algebra.BigOperators.Group.Finset.Sigma
+            Mathlib.Algebra.BigOperators.GroupWithZero.Finset
+            Mathlib.Algebra.BigOperators.Intervals
+            Mathlib.Algebra.BigOperators.NatAntidiagonal
+            Mathlib.Algebra.BigOperators.Ring.Finset
+            Mathlib.Algebra.BigOperators.Ring.List
+            Mathlib.Algebra.CharP.Two
+            Mathlib.Algebra.Divisibility.Basic
+            Mathlib.Algebra.Field.ZMod
+            Mathlib.Algebra.FreeAlgebra
+            Mathlib.Algebra.Group.Action.Pretransitive
+            Mathlib.Algebra.Group.Equiv.Basic
+            Mathlib.Algebra.Group.Fin.Basic
+            Mathlib.Algebra.Group.Nat.Even
+            Mathlib.Algebra.Group.Pi.Units
+            Mathlib.Algebra.Group.Prod
+            Mathlib.Algebra.Group.Units.Equiv
+            Mathlib.Algebra.Module.LinearMap.Basic
+            Mathlib.Algebra.Module.Pi
+            Mathlib.Algebra.MvPolynomial.Basic
+            Mathlib.Algebra.MvPolynomial.CommRing
+            Mathlib.Algebra.MvPolynomial.Degrees
+            Mathlib.Algebra.MvPolynomial.Eval
+            Mathlib.Algebra.MvPolynomial.Rename
+            Mathlib.Algebra.Order.Archimedean.Real.Basic
+            Mathlib.Algebra.Order.BigOperators.Group.Finset
+            Mathlib.Algebra.Order.BigOperators.Ring.Finset
+            Mathlib.Algebra.Order.Field.GeomSum
+            Mathlib.Algebra.Order.Floor.Div
+            Mathlib.Algebra.Order.Floor.Semifield
+            Mathlib.Algebra.Order.Floor.Semiring
+            Mathlib.Algebra.Order.Group.MinMax
+            Mathlib.Algebra.Order.GroupWithZero.Basic
+            Mathlib.Algebra.Order.Module.Rat
+            Mathlib.Algebra.Polynomial.AlgebraMap
+            Mathlib.Algebra.Polynomial.Basis
+            Mathlib.Algebra.Polynomial.Coeff
+            Mathlib.Algebra.Polynomial.Div
+            Mathlib.Algebra.Polynomial.Laurent
+            Mathlib.Algebra.Ring.Basic
+            Mathlib.Analysis.Asymptotics.Defs
+            Mathlib.Analysis.Calculus.Deriv.Slope
+            Mathlib.Analysis.Calculus.FDeriv.Norm
+            Mathlib.Analysis.Calculus.Rademacher
+            Mathlib.Analysis.Convex.Basic
+            Mathlib.Analysis.Convex.Cone.Extension
+            Mathlib.Analysis.Convex.KreinMilman
+            Mathlib.Analysis.Convex.Topology
+            Mathlib.Analysis.InnerProductSpace.OfNorm
+            Mathlib.Analysis.InnerProductSpace.PiL2
+            Mathlib.Analysis.Normed.Module.Seminorm.Basic
+            Mathlib.Analysis.Real.Sqrt
+            Mathlib.Analysis.SpecialFunctions.Exp
+            Mathlib.Analysis.SpecialFunctions.ImproperIntegrals
+            Mathlib.Analysis.SpecialFunctions.Log.Base
+            Mathlib.Analysis.SpecialFunctions.Log.Basic
+            Mathlib.Analysis.SpecialFunctions.Log.Summable
+            Mathlib.Analysis.SpecialFunctions.Pow.Asymptotics
+            Mathlib.Analysis.SpecialFunctions.Pow.Continuity
+            Mathlib.Analysis.SpecialFunctions.Pow.NNReal
+            Mathlib.Analysis.SpecialFunctions.Pow.NthRootLemmas
+            Mathlib.Analysis.SpecialFunctions.Pow.Real
+            Mathlib.Analysis.SpecificLimits.Basic
+            Mathlib.Analysis.SpecificLimits.Normed
+            Mathlib.Analysis.SumIntegralComparisons
+            Mathlib.Basic.Countable.Basic
+            Mathlib.Basic.Real.Basic
+            Mathlib.Combinatorics.Pigeonhole
+            Mathlib.Combinatorics.SimpleGraph.Connectivity.Connected
+            Mathlib.Computability.TuringMachine.Tape
+            Mathlib.Data.Fin.Basic
+            Mathlib.Data.Fin.Embedding
+            Mathlib.Data.Fin.Tuple.Basic
+            Mathlib.Data.Fin.Tuple.Take
+            Mathlib.Data.Fin.VecNotation
+            Mathlib.Data.Finset.Card
+            Mathlib.Data.Finset.CastCard
+            Mathlib.Data.Finset.Fin
+            Mathlib.Data.Finset.Lattice.Fold
+            Mathlib.Data.Finset.Max
+            Mathlib.Data.Finset.Powerset
+            Mathlib.Data.Finset.Sort
+            Mathlib.Data.Finset.Sum
+            Mathlib.Data.Finset.SymmDiff
+            Mathlib.Data.Finsupp.Basic
+            Mathlib.Data.Finsupp.Multiset
+            Mathlib.Data.Fintype.BigOperators
+            Mathlib.Data.Fintype.Card
+            Mathlib.Data.Fintype.EquivFin
+            Mathlib.Data.Fintype.Option
+            Mathlib.Data.Fintype.Perm
+            Mathlib.Data.Fintype.Pi
+            Mathlib.Data.Fintype.Powerset
+            Mathlib.Data.Fintype.Prod
+            Mathlib.Data.Fintype.Sigma
+            Mathlib.Data.Fintype.Sum
+            Mathlib.Data.LawfulXor.Equiv
+            Mathlib.Data.List.Basic
+            Mathlib.Data.List.Chain
+            Mathlib.Data.List.Count
+            Mathlib.Data.List.FinRange
+            Mathlib.Data.List.InsertIdx
+            Mathlib.Data.List.Nodup
+            Mathlib.Data.List.NodupEquivFin
+            Mathlib.Data.List.OfFn
+            Mathlib.Data.List.Sort
+            Mathlib.Data.List.TakeDrop
+            Mathlib.Data.Matrix.Basic
+            Mathlib.Data.Matrix.Mul
+            Mathlib.Data.Multiset.Defs
+            Mathlib.Data.Nat.Basic
+            Mathlib.Data.Nat.BitIndices
+            Mathlib.Data.Nat.Bitwise
+            Mathlib.Data.Nat.Choose.Basic
+            Mathlib.Data.Nat.Choose.Bounds
+            Mathlib.Data.Nat.Choose.Cast
+            Mathlib.Data.Nat.Choose.Sum
+            Mathlib.Data.Nat.Choose.Vandermonde
+            Mathlib.Data.Nat.Count
+            Mathlib.Data.Nat.Find
+            Mathlib.Data.Nat.Log
+            Mathlib.Data.Nat.ModEq
+            Mathlib.Data.Nat.Pairing
+            Mathlib.Data.Nat.Size
+            Mathlib.Data.Nat.Sqrt
+            Mathlib.Data.Prod.Lex
+            Mathlib.Data.Rat.Floor
+            Mathlib.Data.Set.Finite.List
+            Mathlib.Data.Sum.Order
+            Mathlib.Data.ZMod.Basic
+            Mathlib.Data.ZMod.Defs
+            Mathlib.FieldTheory.Finite.Basic
+            Mathlib.Geometry.Convex.Cone.Pointed
+            Mathlib.GroupTheory.GroupAction.Basic
+            Mathlib.GroupTheory.MonoidLocalization.GrothendieckGroup
+            Mathlib.GroupTheory.Perm.Cycle.Basic
+            Mathlib.Init
+            Mathlib.LinearAlgebra.Basis.VectorSpace
+            Mathlib.LinearAlgebra.CliffordAlgebra.Contraction
+            Mathlib.LinearAlgebra.CliffordAlgebra.Fold
+            Mathlib.LinearAlgebra.Dimension.Constructions
+            Mathlib.LinearAlgebra.ExteriorAlgebra.Basis
+            Mathlib.LinearAlgebra.ExteriorPower.Basis
+            Mathlib.LinearAlgebra.FiniteDimensional.Basic
+            Mathlib.LinearAlgebra.FiniteDimensional.Lemmas
+            Mathlib.LinearAlgebra.Finsupp.LinearCombination
+            Mathlib.LinearAlgebra.Finsupp.VectorSpace
+            Mathlib.LinearAlgebra.LinearIndependent.Basic
+            Mathlib.LinearAlgebra.LinearIndependent.Lemmas
+            Mathlib.LinearAlgebra.Matrix.Block
+            Mathlib.LinearAlgebra.Matrix.Kronecker
+            Mathlib.LinearAlgebra.Matrix.NonsingularInverse
+            Mathlib.LinearAlgebra.Matrix.Rank
+            Mathlib.LinearAlgebra.Matrix.Reindex
+            Mathlib.LinearAlgebra.Matrix.Symmetric
+            Mathlib.LinearAlgebra.Matrix.ToLin
+            Mathlib.LinearAlgebra.TensorProduct.Basis
+            Mathlib.LinearAlgebra.TensorProduct.Matrix
+            Mathlib.Logic.Equiv.Fin.Basic
+            Mathlib.Logic.Equiv.Fin.Rotate
+            Mathlib.Logic.Equiv.List
+            Mathlib.Logic.Equiv.Nat
+            Mathlib.Logic.Equiv.Prod
+            Mathlib.Logic.Equiv.Set
+            Mathlib.Logic.Equiv.Sum
+            Mathlib.Logic.Function.Basic
+            Mathlib.Logic.Relation
+            Mathlib.Order.BooleanAlgebra.Basic
+            Mathlib.Order.ConditionallyCompleteLattice.Group
+            Mathlib.Order.CountableDenseLinearOrder
+            Mathlib.Order.Hom.PowersetCard
+            Mathlib.Order.Interval.Finset.Fin
+            Mathlib.Order.Interval.Finset.Nat
+            Mathlib.Order.MinMax
+            Mathlib.Order.Monotone.Basic
+            Mathlib.Order.WithBot
+            Mathlib.RingTheory.Flat.Basic
+            Mathlib.RingTheory.Ideal.Operations
+            Mathlib.RingTheory.Localization.FractionRing
+            Mathlib.RingTheory.MvPolynomial.Homogeneous
+            Mathlib.RingTheory.Nullstellensatz
+            Mathlib.RingTheory.PowerSeries.Trunc
+            Mathlib.RingTheory.PowerSeries.WellKnown
+            Mathlib.RingTheory.TensorProduct.Maps
+            Mathlib.SetTheory.Cardinal.Finite
+            Mathlib.Tactic
+            Mathlib.Tactic.Abel
+            Mathlib.Tactic.DeriveFintype
+            Mathlib.Tactic.FieldSimp
+            Mathlib.Tactic.FinCases
+            Mathlib.Tactic.FunProp
+            Mathlib.Tactic.Linarith
+            Mathlib.Tactic.LinearCombination
+            Mathlib.Tactic.Module
+            Mathlib.Tactic.NoncommRing
+            Mathlib.Tactic.NormNum
+            Mathlib.Tactic.Positivity
+            Mathlib.Tactic.Ring
+            Mathlib.Topology.Algebra.GroupWithZero
+            Mathlib.Topology.Algebra.InfiniteSum.Order
+            Mathlib.Topology.Algebra.InfiniteSum.Ring
+            Mathlib.Topology.Algebra.Order.Field
+            Mathlib.Topology.Algebra.SeparationQuotient.Basic
+            Mathlib.Topology.Compactness.Compact
+            Mathlib.Topology.Instances.Real.Lemmas
+            Mathlib.Topology.MetricSpace.Cauchy
+            Mathlib.Topology.MetricSpace.Completion
+            Mathlib.Topology.MetricSpace.Isometry
+            Mathlib.Topology.MetricSpace.Lipschitz
+            Mathlib.Topology.MetricSpace.Pseudo.Constructions
+            Mathlib.Topology.MetricSpace.Pseudo.Defs
+            Mathlib.Topology.MetricSpace.Pseudo.Lemmas
+            Mathlib.Topology.Order.Compact
+            Mathlib.Topology.Order.IsLUB
+            Mathlib.Topology.Order.Lattice
+            Mathlib.Topology.Order.LiminfLimsup
+            Mathlib.Topology.Order.Monotone
+            Mathlib.Topology.Sequences
+            Mathlib.Topology.UnitInterval
+            '''.split()
+            assert hashlib.sha256(('\n'.join(cache_roots)+'\n').encode()).hexdigest()=='a8e13616b6a67f8a4ccbb5da221fa9ba3755258e6776024c601e4fa28be20395'
+            cache(cwd,cache_roots,['Mathlib/Algebra/Algebra/Basic.olean','Mathlib/Algebra/BigOperators/Group/Finset/Powerset.olean'])
             print('POST_CACHE_FREE_BYTES',shutil.disk_usage(WORK).free,flush=True)
            else:
             env['PATH']=str(WORK/'lean-4.34.1-linux/bin')+':'+env['PATH']
@@ -194,10 +465,15 @@ jobs:
             for t in (saved['control'],saved['exports']['segments']):
              f=OUT/t['file']; assert f.stat().st_size==t['bytes'] and sha(f)==t['sha256']
             record.update(saved,status='NOT_VERIFIED')
+            cache(cwd,['Mathlib'],['Mathlib.olean'])
            for label,mod,theorem,digest in targets:
             if label!=PHASE:continue
             stage=label+'_build'
-            run(['lake','-Kjobs=1','build','+'+mod],cwd,14400)
+            env['LEAN_NUM_THREADS']='1'
+            print('LEAN_NUM_THREADS',stage,env['LEAN_NUM_THREADS'],flush=True)
+            record['resource_before']=resources('before '+stage)
+            run(['lake','build','+'+mod],cwd,14400)
+            record['resource_after']=resources('after '+stage)
             assert sha(cwd.joinpath(*mod.split('.')).with_suffix('.lean'))==digest
             stage=label+'_scope'
             probe=OUT/(label+'_scope.lean')
@@ -214,6 +490,7 @@ jobs:
             (OUT/(PHASE+'_checkpoint.json')).write_text(json.dumps(record,sort_keys=True,indent=2))
            record['status']={'setup':'SETUP_READY_FOR_EXACT_BUILD','segments':'SEGMENTS_READY_FOR_INDEPENDENT_VERIFICATION','final':'EXPORTS_READY_FOR_INDEPENDENT_VERIFICATION'}[PHASE]
           except Exception as e:
+           record['resource_failure']=resources('failure '+stage)
            record.update(failed_stage=stage,failure=type(e).__name__+': '+str(e))
            (OUT/(PHASE+'_failure.txt')).write_text(traceback.format_exc())
           finally:
