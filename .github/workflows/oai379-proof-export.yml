@@ -1,4 +1,4 @@
-name: Pinned public OAI379 proof export
+name: Pinned public OAI379 dependency checkpoint
 'on':
   push:
     branches:
@@ -40,7 +40,7 @@ jobs:
           OUT=Path(os.environ['RUNNER_TEMP'])/'oai379_independent_exports'
           OUT.mkdir(exist_ok=True)
           PHASE=sys.argv[1]
-          assert PHASE in ('setup','segments','final')
+          assert PHASE in ('setup','segments')
           WORK=Path(os.environ['RUNNER_TEMP'])/'oai379_build'
           LOG=OUT/(PHASE+'_replay.log')
           DEADLINE=OUT/'deadline.txt'
@@ -454,41 +454,49 @@ jobs:
             assert hashlib.sha256(('\n'.join(cache_roots)+'\n').encode()).hexdigest()=='a8e13616b6a67f8a4ccbb5da221fa9ba3755258e6776024c601e4fa28be20395'
             cache(cwd,cache_roots,['Mathlib/Algebra/Algebra/Basic.olean','Mathlib/Algebra/BigOperators/Group/Finset/Powerset.olean'])
             print('POST_CACHE_FREE_BYTES',shutil.disk_usage(WORK).free,flush=True)
-           else:
-            env['PATH']=str(WORK/'lean-4.34.1-linux/bin')+':'+env['PATH']
-            exe=WORK/'exporter/.lake/build/bin/lean4export'
-            cwd=WORK/'publisher/lean'
-            saved=json.loads((OUT/'segments_receipt.json').read_text())
-            assert saved['status']=='SEGMENTS_READY_FOR_INDEPENDENT_VERIFICATION'
-            assert (saved['publisher_commit'],saved['lean_commit'],saved['exporter_commit'])==(PIN,LPIN,EXP)
-            assert sha(exe)==saved['exporter_sha256']
-            for t in (saved['control'],saved['exports']['segments']):
-             f=OUT/t['file']; assert f.stat().st_size==t['bytes'] and sha(f)==t['sha256']
-            record.update(saved,status='NOT_VERIFIED')
-            cache(cwd,['Mathlib'],['Mathlib.olean'])
-           for label,mod,theorem,digest in targets:
-            if label!=PHASE:continue
-            stage=label+'_build'
-            env['LEAN_NUM_THREADS']='1'
-            print('LEAN_NUM_THREADS',stage,env['LEAN_NUM_THREADS'],flush=True)
+           if PHASE=='segments':
+            label,mod,theorem,digest=targets[0]
+            stage='segments_build'
+            env.update(LEAN_NUM_THREADS='1',LAKE_ARTIFACT_CACHE='true',LAKE_CACHE_DIR=str(WORK/'lake-native-cache'))
+            mapping=OUT/'segments-deps-outputs.jsonl'
+            depdir=OUT/'segments-deps-native'
+            target=cwd.joinpath(*mod.split('.')).with_suffix('.lean')
+            objectpath=cwd/'.lake/build/lib/lean'/Path(*mod.split('.')).with_suffix('.olean')
+            assert not objectpath.exists() and sha(target)==digest
             record['resource_before']=resources('before '+stage)
-            run(['lake','build','+'+mod],cwd,14400)
+            run(['lake','build','+'+mod+':deps','-o',str(mapping)],cwd,14400)
             record['resource_after']=resources('after '+stage)
-            assert sha(cwd.joinpath(*mod.split('.')).with_suffix('.lean'))==digest
-            stage=label+'_scope'
-            probe=OUT/(label+'_scope.lean')
-            probe.write_text('import '+mod+'\n#check '+theorem+'\n#print axioms '+theorem+'\n')
-            off=run(['lake','env','lean',str(probe)],cwd,900)
-            with LOG.open('rb') as fp:
-             fp.seek(off);value=fp.read().decode(errors='replace')
-            m=re.search(re.escape(theorem)+r"'?\s+depends on axioms:\s*\[([^]]*)\]",value)
-            assert m and 'sorryAx' not in value
-            ax=sorted(a.strip() for a in m.group(1).split(',') if a.strip())
-            assert set(ax)=={'Classical.choice','Quot.sound','propext'}
-            stage=label+'_export'
-            record['exports'][label]=export(exe,mod,theorem,label+'.ndjson.zst',cwd)|{'source_sha256':digest,'axioms':ax}
-            (OUT/(PHASE+'_checkpoint.json')).write_text(json.dumps(record,sort_keys=True,indent=2))
-           record['status']={'setup':'SETUP_READY_FOR_EXACT_BUILD','segments':'SEGMENTS_READY_FOR_INDEPENDENT_VERIFICATION','final':'EXPORTS_READY_FOR_INDEPENDENT_VERIFICATION'}[PHASE]
+            assert mapping.is_file() and mapping.stat().st_size and not objectpath.exists()
+            assert sha(target)==digest
+            stage='stage_dependencies'
+            run(['lake','cache','stage',str(mapping),str(depdir)],cwd,1200)
+            archives=sorted(depdir.glob('*.ltar'))
+            assert len(archives)>100 and (depdir/'outputs.jsonl').stat().st_size
+            assert all(p.is_file() and not p.is_symlink() and p.stat().st_size for p in archives)
+            stage='freshness_no_build'
+            run(['lake','--no-build','build','+'+mod+':deps'],cwd,1200)
+            assert not objectpath.exists()
+            stage='bundle_dependencies'
+            # Public package outputs only; Mathlib is restored separately from its pinned cache.
+            lem=cwd/'.lake/packages/lemmata/.lake/build/lib/lean'
+            lemfiles=sorted(p for p in lem.rglob('*') if p.is_file() and p.name.endswith(('.olean','.olean.private','.olean.server','.ilean')))
+            assert len(lemfiles)>=10 and all(p.resolve().is_relative_to(WORK.resolve()) for p in lemfiles)
+            depfiles=[(p,'root-cache/'+p.name) for p in [depdir/'outputs.jsonl',*archives]]+[
+              (p,'lemmata-lib/'+p.relative_to(lem).as_posix()) for p in lemfiles]
+            byte_count=sum(p.stat().st_size for p,_ in depfiles)
+            assert shutil.disk_usage(OUT).free >= byte_count+2**30
+            manifest=OUT/'segments-deps-inventory.json'
+            manifest.write_text(json.dumps({n:{'bytes':p.stat().st_size,'sha256':sha(p)} for p,n in depfiles},
+              sort_keys=True,separators=(',',':'))+'\n')
+            archive=OUT/'segments-deps.tar'
+            temp=archive.with_suffix('.tar.partial')
+            with tarfile.open(temp,mode='w',format=tarfile.PAX_FORMAT,dereference=True) as tar:
+             for p,n in depfiles: tar.add(p,arcname=n,recursive=False)
+            temp.replace(archive)
+            record['dependency_checkpoint']={'module':mod,'source_sha256':digest,'root_cache_count':len(archives),
+              'lemmata_file_count':len(lemfiles),'target_olean_present':False,'archive_bytes':archive.stat().st_size,
+              'archive_sha256':sha(archive),'inventory_sha256':sha(manifest),'mathlib_restore_required':True}
+           record['status']={'setup':'SETUP_READY_FOR_EXACT_BUILD','segments':'DEPENDENCY_CHECKPOINT_READY_NOT_PROOF'}[PHASE]
           except Exception as e:
            record['resource_failure']=resources('failure '+stage)
            record.update(failed_stage=stage,failure=type(e).__name__+': '+str(e))
@@ -498,9 +506,9 @@ jobs:
            (OUT/(PHASE+'_receipt.json')).write_text(json.dumps(record,sort_keys=True,indent=2))
            print('REPLAY_EXPORT_TERMINAL',json.dumps(record,sort_keys=True),flush=True)
           
-          if record['status'] not in ('SETUP_READY_FOR_EXACT_BUILD','EXPORTS_READY_FOR_INDEPENDENT_VERIFICATION','SEGMENTS_READY_FOR_INDEPENDENT_VERIFICATION'):sys.exit(1)
+          if record['status'] not in ('SETUP_READY_FOR_EXACT_BUILD','DEPENDENCY_CHECKPOINT_READY_NOT_PROOF'):sys.exit(1)
           PY
-          python3 -u "$RUNNER_TEMP/oai379_export.py" setup
+          exec python3 -u "$RUNNER_TEMP/oai379_export.py" setup
       - name: Preserve setup checkpoint
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -514,38 +522,32 @@ jobs:
           compression-level: 0
           retention-days: 3
           if-no-files-found: warn
-      - name: Build and export segments checkpoint
+
+      - name: Compile and stage dependencies without the costly target
+        id: dependencies
         shell: bash
-        run: python3 -u "$RUNNER_TEMP/oai379_export.py" segments
-      - name: Preserve segments-checkpoint
-        if: always()
+        run: exec python3 -u "$RUNNER_TEMP/oai379_export.py" segments
+      - name: Publish dependency checkpoint before any proof attempt
+        if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: oai379-segments-checkpoint
+          name: oai379-segments-dependencies
           path: |
-            ${{ runner.temp }}/oai379_independent_exports/control.ndjson.zst
-            ${{ runner.temp }}/oai379_independent_exports/segments.ndjson.zst
-            ${{ runner.temp }}/oai379_independent_exports/segments*.json
-            ${{ runner.temp }}/oai379_independent_exports/segments*.lean
-            ${{ runner.temp }}/oai379_independent_exports/segments*.log
-            ${{ runner.temp }}/oai379_independent_exports/segments_failure.txt
+            ${{ runner.temp }}/oai379_independent_exports/segments-deps.tar
+            ${{ runner.temp }}/oai379_independent_exports/segments-deps-inventory.json
+            ${{ runner.temp }}/oai379_independent_exports/segments_receipt.json
           compression-level: 0
           retention-days: 3
-          if-no-files-found: warn
-      - name: Build final compiler proof
-        shell: bash
-        run: python3 -u "$RUNNER_TEMP/oai379_export.py" final
-      - name: Preserve final-export
+          if-no-files-found: error
+      - name: Preserve dependency diagnostics
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: oai379-final-export
+          name: oai379-segments-dependency-diagnostics
           path: |
-            ${{ runner.temp }}/oai379_independent_exports/final.ndjson.zst
-            ${{ runner.temp }}/oai379_independent_exports/final*.json
-            ${{ runner.temp }}/oai379_independent_exports/final*.lean
-            ${{ runner.temp }}/oai379_independent_exports/final*.log
-            ${{ runner.temp }}/oai379_independent_exports/final_failure.txt
-          compression-level: 0
+            ${{ runner.temp }}/oai379_independent_exports/segments_receipt.json
+            ${{ runner.temp }}/oai379_independent_exports/segments_replay.log
+            ${{ runner.temp }}/oai379_independent_exports/segments_failure.txt
+          compression-level: 6
           retention-days: 3
           if-no-files-found: warn
