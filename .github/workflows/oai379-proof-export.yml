@@ -1,4 +1,4 @@
-name: Pinned public OAI379 dependency checkpoint
+name: Pinned public OAI379 dependency checkpoint (Lemmata layout fix)
 'on':
   push:
     branches:
@@ -456,6 +456,13 @@ jobs:
             print('POST_CACHE_FREE_BYTES',shutil.disk_usage(WORK).free,flush=True)
            if PHASE=='segments':
             label,mod,theorem,digest=targets[0]
+            stage='dependency_layout_preflight'
+            lem=cwd/'.lake/packages/lemmata/lean/.lake/build/lib/lean'
+            lean_path=subprocess.check_output(['lake','env','printenv','LEAN_PATH'],cwd=cwd,env=env,text=True,timeout=120).strip().split(os.pathsep)
+            if lem.resolve() not in {Path(x).resolve() for x in lean_path if x}:
+             raise RuntimeError('Pinned Lemmata build root absent from lake env LEAN_PATH: '+str(lem))
+            record['lemmata_build_root_verified']=True
+            print('LEMMATA_LAYOUT_PREFLIGHT_OK',lem,flush=True)
             stage='segments_build'
             env.update(LEAN_NUM_THREADS='1',LAKE_ARTIFACT_CACHE='true',LAKE_CACHE_DIR=str(WORK/'lake-native-cache'))
             mapping=OUT/'segments-deps-outputs.jsonl'
@@ -478,13 +485,18 @@ jobs:
             assert not objectpath.exists()
             stage='bundle_dependencies'
             # Public package outputs only; Mathlib is restored separately from its pinned cache.
-            lem=cwd/'.lake/packages/lemmata/.lake/build/lib/lean'
             lemfiles=sorted(p for p in lem.rglob('*') if p.is_file() and p.name.endswith(('.olean','.olean.private','.olean.server','.ilean')))
-            assert len(lemfiles)>=10 and all(p.resolve().is_relative_to(WORK.resolve()) for p in lemfiles)
+            must={'Lemmata/FockCircuits/FiniteIdentity.olean','Lemmata/FockCircuits/MatchingResidue.olean','Lemmata/FockCircuits/PartitionAnalysis.olean'}
+            got={p.relative_to(lem).as_posix() for p in lemfiles}
+            if len(lemfiles)<10 or not must<=got or any(not p.resolve().is_relative_to(WORK.resolve()) for p in lemfiles):
+             raise RuntimeError(f'Invalid Lemmata outputs: root={lem} count={len(lemfiles)} missing={sorted(must-got)}')
+            print('LEMMATA_CHECKPOINT',len(lemfiles),sorted(must),flush=True)
             depfiles=[(p,'root-cache/'+p.name) for p in [depdir/'outputs.jsonl',*archives]]+[
               (p,'lemmata-lib/'+p.relative_to(lem).as_posix()) for p in lemfiles]
             byte_count=sum(p.stat().st_size for p,_ in depfiles)
-            assert shutil.disk_usage(OUT).free >= byte_count+2**30
+            free=shutil.disk_usage(OUT).free
+            print('BUNDLE_CAPACITY',json.dumps({'free_bytes':free,'payload_bytes':byte_count,'root_cache_count':len(archives),'lemmata_files':len(lemfiles)},sort_keys=True),flush=True)
+            if free < byte_count+2**30: raise RuntimeError('Insufficient disk for dependency bundle')
             manifest=OUT/'segments-deps-inventory.json'
             manifest.write_text(json.dumps({n:{'bytes':p.stat().st_size,'sha256':sha(p)} for p,n in depfiles},
               sort_keys=True,separators=(',',':'))+'\n')
